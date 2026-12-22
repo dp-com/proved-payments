@@ -1,0 +1,6 @@
+name = "ProvedPayments"
+version = "0.1.0"
+defaultTargets = ["ProvedPayments"]
+
+[[lean_lib]]
+name = "ProvedPayments"

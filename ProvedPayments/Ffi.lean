@@ -1,0 +1,78 @@
+import ProvedPayments.Payment
+
+/-!
+# Boundary to the shell
+
+Functions the Rust shell calls. They only convert between machine integers
+and the proved definitions; they contain no logic of their own.
+
+Not covered by the proofs: results are converted back to 64-bit integers,
+which wraps around if a balance exceeds about 9.2 × 10¹⁸ cents.
+
+Every function takes ownership of the list it is given: after a call the
+shell must not use that list again.
+-/
+
+namespace ProvedPayments.Ffi
+
+/-- An empty list of due payments. -/
+@[export pp_dues_empty]
+def duesEmpty (_ : Unit) : List DuePayment := []
+
+/-- Add one due payment to a list. -/
+@[export pp_dues_push]
+def duesPush (l : List DuePayment) (id contractId : UInt64)
+    (amount dueDay paid : Int64) : List DuePayment :=
+  { id := id.toNat, contractId := contractId.toNat, amount := amount.toInt,
+    dueDay := dueDay.toInt, paid := paid.toInt } :: l
+
+/-- Release a list the shell no longer needs. -/
+@[export pp_dues_drop]
+def duesDrop (_ : List DuePayment) : UInt8 := 0
+
+@[export pp_forecast]
+def forecastFfi (balance : Int64) (l : List DuePayment) (d : Int64) : Int64 :=
+  (forecast balance.toInt l d.toInt).toInt64
+
+@[export pp_outstanding]
+def outstandingFfi (l : List DuePayment) (today : Int64) : Int64 :=
+  (outstanding l today.toInt).toInt64
+
+/-- The due payments after recording a payment, ordered by due day. -/
+@[export pp_record_payment_dues]
+def recordPaymentDues (l : List DuePayment) (contractId : UInt64) (x : Int64) :
+    List DuePayment :=
+  (recordPayment contractId.toNat x.toInt l).1
+
+/-- The unallocated credit after recording a payment. -/
+@[export pp_record_payment_credit]
+def recordPaymentCredit (l : List DuePayment) (contractId : UInt64) (x : Int64) :
+    Int64 :=
+  (recordPayment contractId.toNat x.toInt l).2.toInt64
+
+/-! Reading a list back. An index past the end reads as zero. -/
+
+@[export pp_dues_len]
+def duesLen (l : List DuePayment) : UInt64 := l.length.toUInt64
+
+@[export pp_dues_id]
+def duesId (l : List DuePayment) (i : UInt64) : UInt64 :=
+  (l[i.toNat]?.map (·.id.toUInt64)).getD 0
+
+@[export pp_dues_contract]
+def duesContract (l : List DuePayment) (i : UInt64) : UInt64 :=
+  (l[i.toNat]?.map (·.contractId.toUInt64)).getD 0
+
+@[export pp_dues_amount]
+def duesAmount (l : List DuePayment) (i : UInt64) : Int64 :=
+  (l[i.toNat]?.map (·.amount.toInt64)).getD 0
+
+@[export pp_dues_due_day]
+def duesDueDay (l : List DuePayment) (i : UInt64) : Int64 :=
+  (l[i.toNat]?.map (·.dueDay.toInt64)).getD 0
+
+@[export pp_dues_paid]
+def duesPaid (l : List DuePayment) (i : UInt64) : Int64 :=
+  (l[i.toNat]?.map (·.paid.toInt64)).getD 0
+
+end ProvedPayments.Ffi
