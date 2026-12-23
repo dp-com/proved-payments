@@ -17,7 +17,8 @@ checks that the code satisfies every theorem.
 | 2026-12-22 | Two due payments of one contract on the same day are paid in their stored order. |
 | 2026-12-22 | R9 assumes no due payment is overpaid to begin with. Checking imported data against this is left for when import is built. |
 
-R1 to R12 are signed off.
+R1 to R12 are signed off. R13 to R17 (calendar dates) are a draft and
+**await sign-off**.
 
 ## Terms
 
@@ -62,13 +63,33 @@ due payments in due-date order, earliest first.
 
 Theorems are in `ProvedPayments/Payment.lean`.
 
+## Calendar dates
+
+Dates follow the Gregorian calendar, including for years before it was
+introduced. Every date has a day number; day 0 is 1 January 1970.
+
+| ID | Requirement | Example | Theorem |
+|---|---|---|---|
+| R13 | Converting a date that exists to a day number and back gives the same date. | 2026-12-22 → 20809 → 2026-12-22. | `Date.ofDay_toDay` |
+| R14 | Every day number belongs to exactly one date that exists: converting a number to a date and back gives the same number. | 11016 → 2000-02-29 → 11016. No number ever turns into 30 February. | `Date.toDay_ofDay` |
+| R15 | Dates and day numbers are in the same order. | 2027-01-31 is before 2027-02-01, and its number is smaller. | `Date.before_iff_toDay_lt` |
+| R16 | The day after a date that exists also exists, and its number is one more. | 2027-02-28 → 2027-03-01; 2028-02-28 → 2028-02-29; 2026-12-31 → 2027-01-01. | `Date.toDay_next` |
+| R17 | Fixed points agree with the published calendar. | 1970-01-01 is day 0; 2000-02-29 is day 11016; 2026-12-22 is day 20809. | `Date.toDay_origin`, `Date.toDay_examples` |
+
+A date exists when its month is 1 to 12 and its day is 1 to the length of that
+month. February has 29 days in a leap year: a year divisible by 4, except
+century years not divisible by 400.
+
+Theorems are in `ProvedPayments/Date.lean`.
+
 ## Not covered by proofs
 
 - The Rust shell, the window and the database.
 - The boundary in `ProvedPayments/Ffi.lean` and `shell/shim.c`: results are
   returned as 64-bit integers, which wrap around above roughly 9.2 × 10¹⁸
   cents.
-- Conversion between calendar dates and day numbers (not written yet).
+- Reading a date from text such as `2027-01-31`, which the shell does before
+  the core checks that the date exists.
 - That stored data starts with no overpaid due payment, which R9 assumes.
 - That the shell updates the balance by the payment amount when it records a
   payment. R12 states what holds if it does.

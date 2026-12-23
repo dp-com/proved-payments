@@ -1,4 +1,5 @@
 import ProvedPayments.Payment
+import ProvedPayments.Date
 
 /-!
 # Boundary to the shell
@@ -74,5 +75,25 @@ def duesDueDay (l : List DuePayment) (i : UInt64) : Int64 :=
 @[export pp_dues_paid]
 def duesPaid (l : List DuePayment) (i : UInt64) : Int64 :=
   (l[i.toNat]?.map (·.paid.toInt64)).getD 0
+
+/-! Calendar dates. -/
+
+/-- 1 if the date exists in the calendar, 0 otherwise. -/
+@[export pp_date_valid]
+def dateValid (y m d : Int64) : UInt8 :=
+  if (Date.mk y.toInt m.toInt d.toInt).Valid then 1 else 0
+
+/-- The day number of a date. Only meaningful for a valid date. -/
+@[export pp_date_to_day]
+def dateToDay (y m d : Int64) : Int64 := (Date.mk y.toInt m.toInt d.toInt).toDay.toInt64
+
+@[export pp_day_year]
+def dayYear (n : Int64) : Int64 := (Date.ofDay n.toInt).year.toInt64
+
+@[export pp_day_month]
+def dayMonth (n : Int64) : Int64 := (Date.ofDay n.toInt).month.toInt64
+
+@[export pp_day_day]
+def dayDay (n : Int64) : Int64 := (Date.ofDay n.toInt).day.toInt64
 
 end ProvedPayments.Ffi

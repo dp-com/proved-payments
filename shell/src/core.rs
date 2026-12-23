@@ -29,6 +29,12 @@ extern "C" {
     fn pp_dues_amount(l: LeanObj, i: u64) -> i64;
     fn pp_dues_due_day(l: LeanObj, i: u64) -> i64;
     fn pp_dues_paid(l: LeanObj, i: u64) -> i64;
+
+    fn pp_date_valid(y: i64, m: i64, d: i64) -> u8;
+    fn pp_date_to_day(y: i64, m: i64, d: i64) -> i64;
+    fn pp_day_year(n: i64) -> i64;
+    fn pp_day_month(n: i64) -> i64;
+    fn pp_day_day(n: i64) -> i64;
 }
 
 static INIT: Once = Once::new();
@@ -39,6 +45,50 @@ fn init() {
         initialize_ProvedPayments_ProvedPayments(1);
         lean_io_mark_end_initialization();
     });
+}
+
+/// A calendar date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Date {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+}
+
+impl Date {
+    /// The day number of this date (day 0 is 1970-01-01), or `None` if the
+    /// date does not exist in the calendar.
+    pub fn to_day(self) -> Option<i64> {
+        init();
+        if unsafe { pp_date_valid(self.year, self.month, self.day) } == 1 {
+            Some(unsafe { pp_date_to_day(self.year, self.month, self.day) })
+        } else {
+            None
+        }
+    }
+
+    /// The date with the given day number.
+    pub fn from_day(n: i64) -> Date {
+        init();
+        unsafe { Date { year: pp_day_year(n), month: pp_day_month(n), day: pp_day_day(n) } }
+    }
+
+    /// Parses `YYYY-MM-DD`. Returns `None` for bad syntax or a date that does not exist.
+    pub fn parse(s: &str) -> Option<Date> {
+        let mut it = s.splitn(3, '-');
+        let date = Date {
+            year: it.next()?.parse().ok()?,
+            month: it.next()?.parse().ok()?,
+            day: it.next()?.parse().ok()?,
+        };
+        date.to_day().map(|_| date)
+    }
+}
+
+impl std::fmt::Display for Date {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
 }
 
 /// A payment that a contract says is due.
@@ -139,6 +189,30 @@ mod tests {
             due(3, 2, 250_000, 27, 0),
             due(4, 1, -50_000, 70, 0),
         ]
+    }
+
+    #[test]
+    fn dates_match_published_calendar() {
+        let day = |y, m, d| Date { year: y, month: m, day: d }.to_day();
+        assert_eq!(day(1970, 1, 1), Some(0));
+        assert_eq!(day(1969, 12, 31), Some(-1));
+        assert_eq!(day(2000, 2, 29), Some(11_016));
+        assert_eq!(day(2026, 12, 22), Some(20_809));
+        assert_eq!(day(2026, 2, 29), None); // 2026 is not a leap year
+        assert_eq!(day(1900, 2, 29), None); // century rule
+        assert_eq!(day(2026, 13, 1), None);
+        assert_eq!(day(2026, 4, 31), None);
+    }
+
+    #[test]
+    fn dates_round_trip() {
+        for n in (-800_000..800_000).step_by(37) {
+            assert_eq!(Date::from_day(n).to_day(), Some(n));
+        }
+        assert_eq!(Date::from_day(20_809).to_string(), "2026-12-22");
+        assert_eq!(Date::parse("2027-01-31"), Some(Date { year: 2027, month: 1, day: 31 }));
+        assert_eq!(Date::parse("2027-02-30"), None);
+        assert_eq!(Date::parse("soon"), None);
     }
 
     #[test]

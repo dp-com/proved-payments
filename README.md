@@ -11,6 +11,7 @@ reference for features.
   theorem per requirement.
 - `ProvedPayments/Payment.lean`: recording an actual payment, with carry-over
   to the contract's next due payment.
+- `ProvedPayments/Date.lean`: calendar dates and their day numbers.
 - `ProvedPayments/Ffi.lean`: the functions the shell calls. No logic.
 - `REQUIREMENTS.md`: the requirements in plain language, each linked to its
   theorem, and what is not covered by proofs.
