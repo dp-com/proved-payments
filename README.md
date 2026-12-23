@@ -18,8 +18,8 @@ reference for features.
 - `REQUIREMENTS.md`: the requirements in plain language, each linked to its
   theorem, and what is not covered by proofs.
 - `shell/`: Rust program that calls the Lean core. `src/core.rs` wraps the
-  core, `src/store.rs` is the SQLite database, `src/main.rs` is a command-line
-  interface. The window from the prototype is not ported yet.
+  core, `src/store.rs` is the SQLite database, `src/gui.rs` is the window,
+  `src/cli.rs` is the command-line interface.
 
 ## Check the proofs
 
@@ -39,7 +39,16 @@ A proof with a gap does not build. To see what a theorem rests on:
     cargo build
 
 The program is then `shell/target/debug/proved_payments_shell`. Called `pp`
-below:
+below. Without a command it opens the window:
+
+    pp
+
+The window has pages for the dashboard, contracts, due payments, actual
+payments and the forecast, and a button to back up the database. Unlike the
+prototype it has no SQL console and no script editor: every change goes
+through the proved core, so the window cannot store inconsistent data.
+
+The same actions are available as commands:
 
     pp balance 1000.00
     pp contract Rent

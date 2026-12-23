@@ -55,6 +55,7 @@ pub enum Error {
     UnknownContract(u64),
     /// The balance would not fit in the stored number.
     TooLarge,
+    File(String),
 }
 
 impl fmt::Display for Error {
@@ -68,6 +69,7 @@ impl fmt::Display for Error {
                  due payment is overpaid or paid in the wrong direction); nothing was changed"
             ),
             Error::UnknownContract(c) => write!(f, "there is no contract {c}"),
+            Error::File(why) => write!(f, "file error: {why}"),
             Error::TooLarge => write!(f, "the balance would be too large to store"),
         }
     }
@@ -223,6 +225,16 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(recorded.credit)
+    }
+
+    /// Writes a complete copy of the database to `path`, replacing any file there.
+    pub fn backup(&self, path: &Path) -> Result<()> {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|e| Error::File(e.to_string()))?;
+        }
+        let path = path.to_str().ok_or(Error::File("the file name is not valid text".into()))?;
+        self.conn.execute("VACUUM INTO ?1", [path])?;
+        Ok(())
     }
 
     /// The recorded actual payments, oldest first.
@@ -384,6 +396,23 @@ mod tests {
             .execute("UPDATE due_payments SET paid_cents = -60000", [])
             .unwrap();
         assert!(matches!(Store::open(&path), Err(Error::Inconsistent)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn backup_is_a_complete_copy() {
+        let dir = std::env::temp_dir().join(format!("pp-backup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("copy.db");
+        std::fs::write(&path, "old file").unwrap();
+        let mut s = sample();
+        s.pay(1, -70_000, 12, "").unwrap();
+        s.backup(&path).unwrap();
+        let copy = Store::open(&path).unwrap();
+        assert_eq!(copy.balance().unwrap(), s.balance().unwrap());
+        assert_eq!(copy.dues().unwrap(), s.dues().unwrap());
+        assert_eq!(copy.payments().unwrap().len(), 1);
+        assert_eq!(copy.contracts().unwrap().len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -104,7 +104,10 @@ Theorems are in `ProvedPayments/Store.lean`.
 
 ## Not covered by proofs
 
-- The Rust shell and the window.
+- The Rust shell and the window: that the window shows the numbers the core
+  computed, and passes on what the user entered. The window can change stored
+  data only through the operations above.
+- Today's date, which comes from the computer's clock.
 - The database code in `shell/src/store.rs`: that SQLite stores what it is
   given, that the shell writes back exactly what the core computed, and that
   a payment is stored completely or not at all. These are covered by tests.

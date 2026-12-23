@@ -1,0 +1,764 @@
+//! The window. Not covered by proofs.
+//!
+//! Every number shown comes from the proved core, and every change goes
+//! through `Store`, which lets the core compute it. There is no way to edit
+//! stored data directly from the window.
+
+use crate::core::{self, Date, DuePayment};
+use crate::store::{ActualPayment, Contract, Store, StoredDue};
+use crate::text::{self, money};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Rounding, Vec2};
+use egui_extras::{Column, TableBuilder};
+use std::path::Path;
+
+const ACCENT: Color32 = Color32::from_rgb(120, 160, 255);
+const GOOD: Color32 = Color32::from_rgb(130, 220, 150);
+const BAD: Color32 = Color32::from_rgb(255, 130, 120);
+const MUTED: Color32 = Color32::from_rgb(150, 150, 160);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tab {
+    Dashboard,
+    Contracts,
+    Dues,
+    Payments,
+    Forecast,
+}
+
+const TABS: [(Tab, &str); 5] = [
+    (Tab::Dashboard, "Dashboard"),
+    (Tab::Contracts, "Contracts"),
+    (Tab::Dues, "Due payments"),
+    (Tab::Payments, "Actual payments"),
+    (Tab::Forecast, "Forecast"),
+];
+
+/// The fields for entering a due payment or an actual payment.
+struct EntryForm {
+    contract: Option<u64>,
+    money_out: bool,
+    amount: String,
+    date: String,
+    note: String,
+}
+
+impl EntryForm {
+    fn new(today: i64) -> Self {
+        EntryForm {
+            contract: None,
+            money_out: true,
+            amount: String::new(),
+            date: Date::from_day(today).to_string(),
+            note: String::new(),
+        }
+    }
+
+    /// Contract, signed amount in cents, and day number.
+    fn read(&self) -> Result<(u64, i64, i64), String> {
+        let contract = self.contract.ok_or("Choose a contract first.")?;
+        let amount = self.amount.trim();
+        if amount.starts_with(['-', '+']) {
+            return Err("Enter the amount without a sign, and choose money in or money out.".into());
+        }
+        let cents = text::amount(amount)?;
+        let day = text::day(self.date.trim())?;
+        Ok((contract, if self.money_out { -cents } else { cents }, day))
+    }
+}
+
+/// One line of the forecast table.
+struct ForecastRow {
+    day: i64,
+    /// Change in the forecast on this day: the unpaid parts due on it.
+    change: i64,
+    forecast: i64,
+}
+
+pub struct App {
+    store: Store,
+    tab: Tab,
+    today: i64,
+
+    // What is stored, as last read.
+    balance: i64,
+    contracts: Vec<Contract>,
+    dues: Vec<StoredDue>,
+    payments: Vec<ActualPayment>,
+    overdue: i64,
+    forecast_rows: Vec<ForecastRow>,
+
+    /// Result of the last action: whether it failed, and what to tell the user.
+    message: Option<(bool, String)>,
+
+    balance_text: String,
+    contract_text: String,
+    due_form: EntryForm,
+    pay_form: EntryForm,
+    forecast_date: String,
+
+    #[cfg(debug_assertions)]
+    frames: u32,
+}
+
+impl App {
+    pub fn new(store: Store, today: i64) -> App {
+        let mut app = App {
+            store,
+            tab: Tab::Dashboard,
+            today,
+            balance: 0,
+            contracts: vec![],
+            dues: vec![],
+            payments: vec![],
+            overdue: 0,
+            forecast_rows: vec![],
+            message: None,
+            balance_text: String::new(),
+            contract_text: String::new(),
+            due_form: EntryForm::new(today),
+            pay_form: EntryForm::new(today),
+            forecast_date: Date::from_day(today).to_string(),
+            #[cfg(debug_assertions)]
+            frames: 0,
+        };
+        if let Err(e) = app.reload() {
+            app.message = Some((true, e));
+        }
+        app
+    }
+
+    fn reload(&mut self) -> Result<(), String> {
+        let e = |e: crate::store::Error| e.to_string();
+        self.balance = self.store.balance().map_err(e)?;
+        self.contracts = self.store.contracts().map_err(e)?;
+        self.dues = self.store.stored_dues().map_err(e)?;
+        self.payments = self.store.payments().map_err(e)?;
+
+        let dues: Vec<DuePayment> = self.dues.iter().map(|s| s.due.clone()).collect();
+        self.overdue = core::outstanding(&dues, self.today);
+
+        // One line for today, then one for each later day on which something is due.
+        let mut days: Vec<i64> =
+            dues.iter().map(|p| p.due_day).filter(|d| *d > self.today).collect();
+        days.dedup(); // stored_dues is ordered by due day
+        self.forecast_rows.clear();
+        let mut previous = self.balance;
+        for day in std::iter::once(self.today).chain(days) {
+            let forecast = core::forecast(self.balance, &dues, day);
+            self.forecast_rows.push(ForecastRow { day, change: forecast - previous, forecast });
+            previous = forecast;
+        }
+        Ok(())
+    }
+
+    /// Reports the outcome of an action and refreshes what is shown.
+    fn finish(&mut self, outcome: Result<String, String>) {
+        self.message = Some(match outcome.and_then(|ok| self.reload().map(|_| ok)) {
+            Ok(text) => (false, text),
+            Err(text) => (true, text),
+        });
+    }
+
+    fn set_balance(&mut self) {
+        let outcome = text::amount(self.balance_text.trim()).and_then(|cents| {
+            self.store.set_balance(cents).map_err(|e| e.to_string())?;
+            self.balance_text.clear();
+            Ok(format!("Balance set to {}.", money(cents)))
+        });
+        self.finish(outcome);
+    }
+
+    fn add_contract(&mut self) {
+        let name = self.contract_text.trim().to_string();
+        let outcome = if name.is_empty() {
+            Err("Enter a description for the contract.".to_string())
+        } else {
+            self.store.add_contract(&name).map_err(|e| e.to_string()).map(|id| {
+                self.contract_text.clear();
+                format!("Added contract {id}: {name}.")
+            })
+        };
+        self.finish(outcome);
+    }
+
+    fn add_due(&mut self) {
+        let outcome = self.due_form.read().and_then(|(contract, cents, day)| {
+            let p = self
+                .store
+                .add_due(contract, cents, day, self.due_form.note.trim())
+                .map_err(|e| e.to_string())?;
+            self.due_form.amount.clear();
+            self.due_form.note.clear();
+            Ok(format!("Added due payment {}: {} on {}.", p.id, money(p.amount), Date::from_day(p.due_day)))
+        });
+        self.finish(outcome);
+    }
+
+    fn record_payment(&mut self) {
+        let outcome = self.pay_form.read().and_then(|(contract, cents, day)| {
+            let credit = self
+                .store
+                .pay(contract, cents, day, self.pay_form.note.trim())
+                .map_err(|e| e.to_string())?;
+            self.pay_form.amount.clear();
+            self.pay_form.note.clear();
+            Ok(if credit == 0 {
+                format!("Recorded payment of {}.", money(cents))
+            } else {
+                format!(
+                    "Recorded payment of {}. {} could not be applied to any due payment (unallocated credit).",
+                    money(cents),
+                    money(credit)
+                )
+            })
+        });
+        self.finish(outcome);
+    }
+
+    fn backup(&mut self) {
+        let Some(path) = rfd::FileDialog::new().set_file_name("proved_payments_backup.db").save_file()
+        else {
+            return;
+        };
+        let outcome = self
+            .store
+            .backup(&path)
+            .map(|_| format!("Backup written to {}.", path.display()))
+            .map_err(|e| e.to_string());
+        self.finish(outcome);
+    }
+
+    fn contract_name(&self, id: u64) -> String {
+        self.contracts
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.description.clone())
+            .unwrap_or_else(|| format!("contract {id}"))
+    }
+
+    /// Draws the whole window.
+    fn ui(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("nav")
+            .exact_width(190.0)
+            .frame(egui::Frame::none().fill(Color32::from_rgb(20, 20, 25)).inner_margin(16.0))
+            .show(ctx, |ui| {
+                ui.heading(RichText::new("Proved Payments").size(20.0).color(ACCENT));
+                ui.label(RichText::new("Calculations proved in Lean").color(MUTED).small());
+                ui.add_space(24.0);
+                for (tab, label) in TABS {
+                    ui.selectable_value(&mut self.tab, tab, label);
+                    ui.add_space(4.0);
+                }
+                ui.add_space(20.0);
+                ui.separator();
+                ui.add_space(8.0);
+                if ui.button("Back up database…").clicked() {
+                    self.backup();
+                }
+            });
+
+        egui::TopBottomPanel::bottom("status")
+            .frame(egui::Frame::none().fill(Color32::from_rgb(12, 12, 15)).inner_margin(10.0))
+            .show(ctx, |ui| match &self.message {
+                Some((failed, text)) => {
+                    ui.label(RichText::new(text).color(if *failed { BAD } else { GOOD }));
+                }
+                None => {
+                    ui.label(RichText::new("Ready.").color(MUTED));
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(28, 28, 30)).inner_margin(24.0))
+            .show(ctx, |ui| match self.tab {
+                Tab::Dashboard => self.draw_dashboard(ui),
+                Tab::Contracts => self.draw_contracts(ui),
+                Tab::Dues => self.draw_dues(ui),
+                Tab::Payments => self.draw_payments(ui),
+                Tab::Forecast => self.draw_forecast(ui),
+            });
+    }
+
+    fn draw_dashboard(&mut self, ui: &mut egui::Ui) {
+        title(ui, "Dashboard");
+        let last = self.forecast_rows.last().map(|r| r.forecast).unwrap_or(self.balance);
+        ui.horizontal_wrapped(|ui| {
+            stat_card(ui, "Balance today", &money(self.balance), ACCENT);
+            stat_card(ui, "Unpaid, due by today", &money(self.overdue), Color32::from_rgb(255, 200, 150));
+            stat_card(ui, "After everything due", &money(last), GOOD);
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("Today is {}.", Date::from_day(self.today))).color(MUTED),
+        );
+
+        ui.add_space(24.0);
+        ui.strong("Set today's real balance");
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.balance_text)
+                    .desired_width(120.0)
+                    .hint_text("1000.00"),
+            );
+            if ui.button("Set balance").clicked() {
+                self.set_balance();
+            }
+        });
+        ui.label(
+            RichText::new("Recording an actual payment moves the balance by itself.").color(MUTED).small(),
+        );
+
+        ui.add_space(24.0);
+        ui.strong("Forecast for a date");
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.forecast_date)
+                    .desired_width(120.0)
+                    .hint_text("YYYY-MM-DD"),
+            );
+            match text::day(self.forecast_date.trim()) {
+                Ok(day) => {
+                    let dues: Vec<DuePayment> = self.dues.iter().map(|s| s.due.clone()).collect();
+                    let value = core::forecast(self.balance, &dues, day);
+                    ui.label(RichText::new(money(value)).size(18.0).strong());
+                    ui.label(RichText::new("expected at the end of that day").color(MUTED));
+                }
+                Err(_) => {
+                    ui.label(RichText::new("Enter a date as YYYY-MM-DD.").color(MUTED));
+                }
+            }
+        });
+    }
+
+    fn draw_contracts(&mut self, ui: &mut egui::Ui) {
+        title(ui, "Contracts");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.contract_text)
+                    .desired_width(260.0)
+                    .hint_text("Description, e.g. Rent"),
+            );
+            if ui.button("Add contract").clicked() {
+                self.add_contract();
+            }
+        });
+        ui.add_space(12.0);
+        TableBuilder::new(ui)
+            .striped(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::initial(50.0))
+            .column(Column::remainder())
+            .header(22.0, |mut header| {
+                header.col(|ui| { ui.strong("No."); });
+                header.col(|ui| { ui.strong("Description"); });
+            })
+            .body(|mut body| {
+                for c in &self.contracts {
+                    body.row(26.0, |mut row| {
+                        row.col(|ui| { ui.label(c.id.to_string()); });
+                        row.col(|ui| { ui.label(&c.description); });
+                    });
+                }
+            });
+    }
+
+    fn draw_dues(&mut self, ui: &mut egui::Ui) {
+        title(ui, "Due payments");
+        if entry_form(ui, "due", &mut self.due_form, &self.contracts, "Due date", "Add due payment") {
+            self.add_due();
+        }
+        ui.add_space(12.0);
+        TableBuilder::new(ui)
+            .striped(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::initial(40.0))
+            .column(Column::initial(130.0).clip(true))
+            .column(Column::initial(90.0))
+            .columns(Column::initial(90.0), 3)
+            .column(Column::remainder().clip(true))
+            .header(22.0, |mut header| {
+                header.col(|ui| { ui.strong("No."); });
+                header.col(|ui| { ui.strong("Contract"); });
+                header.col(|ui| { ui.strong("Due date"); });
+                header.col(|ui| { right(ui, |ui| { ui.strong("Amount"); }); });
+                header.col(|ui| { right(ui, |ui| { ui.strong("Paid"); }); });
+                header.col(|ui| { right(ui, |ui| { ui.strong("Unpaid"); }); });
+                header.col(|ui| { ui.strong("Note"); });
+            })
+            .body(|mut body| {
+                for s in &self.dues {
+                    let p = &s.due;
+                    let unpaid = p.amount - p.paid;
+                    let late = unpaid != 0 && p.due_day < self.today;
+                    body.row(26.0, |mut row| {
+                        row.col(|ui| { ui.label(p.id.to_string()); });
+                        row.col(|ui| { ui.label(self.contract_name(p.contract_id)); });
+                        row.col(|ui| {
+                            let date = RichText::new(Date::from_day(p.due_day).to_string());
+                            ui.label(if late { date.color(BAD) } else { date });
+                        });
+                        row.col(|ui| { amount_cell(ui, p.amount); });
+                        row.col(|ui| { amount_cell(ui, p.paid); });
+                        row.col(|ui| {
+                            if unpaid == 0 {
+                                right(ui, |ui| { ui.label(RichText::new("paid").color(GOOD)); });
+                            } else {
+                                amount_cell(ui, unpaid);
+                            }
+                        });
+                        row.col(|ui| { ui.label(&s.description); });
+                    });
+                }
+            });
+    }
+
+    fn draw_payments(&mut self, ui: &mut egui::Ui) {
+        title(ui, "Actual payments");
+        if entry_form(ui, "pay", &mut self.pay_form, &self.contracts, "Date paid", "Record payment") {
+            self.record_payment();
+        }
+        ui.label(
+            RichText::new(
+                "A payment is applied to the contract's due payments, earliest first. \
+                 What exceeds one carries over to the next.",
+            )
+            .color(MUTED)
+            .small(),
+        );
+        ui.add_space(12.0);
+        TableBuilder::new(ui)
+            .striped(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::initial(40.0))
+            .column(Column::initial(130.0).clip(true))
+            .column(Column::initial(90.0))
+            .columns(Column::initial(90.0), 2)
+            .column(Column::remainder().clip(true))
+            .header(22.0, |mut header| {
+                header.col(|ui| { ui.strong("No."); });
+                header.col(|ui| { ui.strong("Contract"); });
+                header.col(|ui| { ui.strong("Date"); });
+                header.col(|ui| { right(ui, |ui| { ui.strong("Amount"); }); });
+                header.col(|ui| { right(ui, |ui| { ui.strong("Not applied"); }); });
+                header.col(|ui| { ui.strong("Note"); });
+            })
+            .body(|mut body| {
+                for p in self.payments.iter().rev() {
+                    body.row(26.0, |mut row| {
+                        row.col(|ui| { ui.label(p.id.to_string()); });
+                        row.col(|ui| { ui.label(self.contract_name(p.contract_id)); });
+                        row.col(|ui| { ui.label(Date::from_day(p.day).to_string()); });
+                        row.col(|ui| { amount_cell(ui, p.amount); });
+                        row.col(|ui| {
+                            if p.credit != 0 {
+                                amount_cell(ui, p.credit);
+                            }
+                        });
+                        row.col(|ui| { ui.label(&p.description); });
+                    });
+                }
+            });
+    }
+
+    fn draw_forecast(&mut self, ui: &mut egui::Ui) {
+        title(ui, "Forecast");
+        ui.label(
+            RichText::new(
+                "Expected balance at the end of each day on which something is due, if every \
+                 unpaid part is paid on its due day. The first line includes everything already overdue.",
+            )
+            .color(MUTED),
+        );
+        ui.add_space(12.0);
+        TableBuilder::new(ui)
+            .striped(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::initial(110.0))
+            .columns(Column::initial(120.0), 2)
+            .column(Column::remainder())
+            .header(22.0, |mut header| {
+                header.col(|ui| { ui.strong("Date"); });
+                header.col(|ui| { right(ui, |ui| { ui.strong("Change"); }); });
+                header.col(|ui| { right(ui, |ui| { ui.strong("Expected balance"); }); });
+                header.col(|_| {});
+            })
+            .body(|mut body| {
+                for (i, r) in self.forecast_rows.iter().enumerate() {
+                    body.row(26.0, |mut row| {
+                        row.col(|ui| {
+                            let date = Date::from_day(r.day).to_string();
+                            ui.label(if i == 0 { format!("{date} (today)") } else { date });
+                        });
+                        row.col(|ui| { amount_cell(ui, r.change); });
+                        row.col(|ui| {
+                            right(ui, |ui| {
+                                let text = RichText::new(money(r.forecast)).strong();
+                                ui.label(if r.forecast < 0 { text.color(BAD) } else { text });
+                            });
+                        });
+                        row.col(|_| {});
+                    });
+                }
+            });
+    }
+}
+
+fn title(ui: &mut egui::Ui, text: &str) {
+    ui.heading(RichText::new(text).size(24.0).color(Color32::WHITE));
+    ui.add_space(14.0);
+}
+
+fn right(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    ui.with_layout(Layout::right_to_left(Align::Center), content);
+}
+
+fn amount_cell(ui: &mut egui::Ui, cents: i64) {
+    right(ui, |ui| {
+        ui.label(RichText::new(money(cents)).monospace());
+    });
+}
+
+fn stat_card(ui: &mut egui::Ui, title: &str, value: &str, color: Color32) {
+    egui::Frame::none()
+        .fill(Color32::from_rgb(38, 38, 42))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Vec2::new(18.0, 14.0))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_min_width(140.0);
+                ui.label(RichText::new(title).size(13.0).color(MUTED));
+                ui.label(RichText::new(value).size(24.0).color(color).strong());
+            });
+        });
+}
+
+/// Draws the fields of an entry form. Returns true when its button is clicked.
+fn entry_form(
+    ui: &mut egui::Ui,
+    id: &str,
+    form: &mut EntryForm,
+    contracts: &[Contract],
+    date_label: &str,
+    button: &str,
+) -> bool {
+    let mut clicked = false;
+    egui::Frame::none()
+        .fill(Color32::from_rgb(34, 34, 38))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            if contracts.is_empty() {
+                ui.label(RichText::new("Add a contract first, on the Contracts page.").color(MUTED));
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                let chosen = form
+                    .contract
+                    .and_then(|id| contracts.iter().find(|c| c.id == id))
+                    .map(|c| c.description.as_str())
+                    .unwrap_or("Choose contract");
+                egui::ComboBox::from_id_source(id).selected_text(chosen).show_ui(ui, |ui| {
+                    for c in contracts {
+                        ui.selectable_value(&mut form.contract, Some(c.id), &c.description);
+                    }
+                });
+                ui.radio_value(&mut form.money_out, true, "Money out");
+                ui.radio_value(&mut form.money_out, false, "Money in");
+                ui.add(egui::TextEdit::singleline(&mut form.amount).desired_width(90.0).hint_text("500.00"));
+                ui.label(date_label);
+                ui.add(egui::TextEdit::singleline(&mut form.date).desired_width(90.0).hint_text("YYYY-MM-DD"));
+                ui.add(egui::TextEdit::singleline(&mut form.note).desired_width(140.0).hint_text("Note (optional)"));
+                clicked = ui.button(button).clicked();
+            });
+        });
+    clicked
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ui(ctx);
+        #[cfg(debug_assertions)]
+        self.development_screenshot(ctx);
+    }
+}
+
+#[cfg(debug_assertions)]
+impl App {
+    /// Development aid, absent from release builds: with `PP_SCREENSHOT=file.ppm`
+    /// set, saves a picture of the window and exits. `PP_TAB=2` picks the page.
+    fn development_screenshot(&mut self, ctx: &egui::Context) {
+        let Ok(path) = std::env::var("PP_SCREENSHOT") else { return };
+        self.frames += 1;
+        if self.frames == 1 {
+            if let Some(n) = std::env::var("PP_TAB").ok().and_then(|t| t.parse::<usize>().ok()) {
+                self.tab = TABS[n % TABS.len()].0;
+            }
+        }
+        if self.frames == 5 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        }
+        let image = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = image {
+            let mut bytes = format!("P6\n{} {}\n255\n", image.size[0], image.size[1]).into_bytes();
+            for p in &image.pixels {
+                bytes.extend_from_slice(&[p.r(), p.g(), p.b()]);
+            }
+            std::fs::write(&path, bytes).expect("write screenshot");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// Shown instead of the app when the database cannot be used.
+struct Refused(String);
+
+impl eframe::App for Refused {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(20.0);
+            ui.heading("The database cannot be opened");
+            ui.add_space(10.0);
+            ui.label(RichText::new(&self.0).color(BAD));
+            ui.add_space(10.0);
+            ui.label("Nothing was changed. Restore a backup, or open another file with --db FILE.");
+        });
+    }
+}
+
+/// Opens the window on the database at `db`.
+pub fn run(db: &Path) -> Result<(), String> {
+    let opened = Store::open(db).map_err(|e| format!("{}: {e}", db.display()));
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1000.0, 640.0])
+            .with_min_inner_size([640.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Proved Payments",
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            match opened {
+                Ok(store) => Box::new(App::new(store, text::today())),
+                Err(why) => Box::new(Refused(why)),
+            }
+        }),
+    )
+    .map_err(|e| format!("the window could not be opened: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TODAY: i64 = 20; // rent of day 10 is overdue
+
+    fn app() -> App {
+        let mut s = Store::in_memory();
+        s.set_balance(100_000).unwrap();
+        let rent = s.add_contract("Rent").unwrap();
+        let salary = s.add_contract("Salary").unwrap();
+        s.add_due(rent, -50_000, 10, "January").unwrap();
+        s.add_due(salary, 250_000, 27, "").unwrap();
+        s.add_due(rent, -50_000, 40, "February").unwrap();
+        s.add_due(rent, -50_000, 40, "Service charge").unwrap();
+        App::new(s, TODAY)
+    }
+
+    fn failed(app: &App) -> bool {
+        app.message.as_ref().map(|m| m.0).unwrap_or(false)
+    }
+
+    #[test]
+    fn every_page_draws() {
+        let mut app = app();
+        app.pay_form = EntryForm { contract: Some(1), amount: "700".into(), ..EntryForm::new(TODAY) };
+        app.record_payment();
+        for (tab, _) in TABS {
+            app.tab = tab;
+            let ctx = egui::Context::default();
+            for _ in 0..2 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| app.ui(ctx));
+            }
+        }
+        let mut refused = Refused("broken".into());
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| ui.label(&refused.0));
+        });
+        refused.0.clear();
+    }
+
+    #[test]
+    fn forecast_lines_start_today_and_follow_due_days() {
+        let app = app();
+        assert_eq!(app.overdue, -50_000);
+        let rows: Vec<(i64, i64, i64)> =
+            app.forecast_rows.iter().map(|r| (r.day, r.change, r.forecast)).collect();
+        assert_eq!(rows, vec![(20, -50_000, 50_000), (27, 250_000, 300_000), (40, -100_000, 200_000)]);
+    }
+
+    #[test]
+    fn forms_go_through_the_store() {
+        let mut app = app();
+        app.balance_text = "2000".into();
+        app.set_balance();
+        assert_eq!(app.balance, 200_000);
+
+        app.contract_text = " Insurance ".into();
+        app.add_contract();
+        assert_eq!(app.contracts.last().unwrap().description, "Insurance");
+
+        app.due_form = EntryForm {
+            contract: Some(3),
+            amount: "120.50".into(),
+            date: "1970-03-01".into(),
+            ..EntryForm::new(TODAY)
+        };
+        app.add_due();
+        assert!(!failed(&app));
+        let added = &app.dues.last().unwrap().due;
+        assert_eq!((added.contract_id, added.amount, added.due_day, added.paid), (3, -12_050, 59, 0));
+
+        app.pay_form = EntryForm { contract: Some(1), amount: "700".into(), ..EntryForm::new(TODAY) };
+        app.record_payment();
+        assert!(!failed(&app));
+        assert_eq!(app.balance, 130_000);
+        assert_eq!(app.payments.len(), 1);
+        assert_eq!(app.overdue, 0);
+        assert!(app.pay_form.amount.is_empty());
+    }
+
+    #[test]
+    fn bad_input_is_reported_and_stores_nothing() {
+        let mut app = app();
+        let try_due = |app: &mut App, contract, amount: &str, date: &str| {
+            app.due_form = EntryForm { contract, amount: amount.into(), date: date.into(), ..EntryForm::new(TODAY) };
+            app.add_due();
+            failed(app)
+        };
+        assert!(try_due(&mut app, None, "5", "2027-01-01"));
+        assert!(try_due(&mut app, Some(1), "-5", "2027-01-01"));
+        assert!(try_due(&mut app, Some(1), "5.123", "2027-01-01"));
+        assert!(try_due(&mut app, Some(1), "5", "2027-02-30"));
+        assert!(try_due(&mut app, Some(1), "", "2027-01-01"));
+        assert_eq!(app.dues.len(), 4);
+
+        app.balance_text = "lots".into();
+        app.set_balance();
+        assert!(failed(&app));
+        app.contract_text = "  ".into();
+        app.add_contract();
+        assert!(failed(&app));
+        assert_eq!((app.balance, app.contracts.len()), (100_000, 2));
+    }
+}

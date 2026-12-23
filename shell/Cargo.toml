@@ -5,3 +5,7 @@ edition = "2021"
 
 [dependencies]
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+eframe = { version = "0.27", features = ["wayland", "x11"] }
+egui_extras = "0.27"
+rfd = "0.17.2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
