@@ -1,5 +1,6 @@
 import ProvedPayments.Payment
 import ProvedPayments.Date
+import ProvedPayments.Store
 
 /-!
 # Boundary to the shell
@@ -75,6 +76,18 @@ def duesDueDay (l : List DuePayment) (i : UInt64) : Int64 :=
 @[export pp_dues_paid]
 def duesPaid (l : List DuePayment) (i : UInt64) : Int64 :=
   (l[i.toNat]?.map (·.paid.toInt64)).getD 0
+
+/-! Stored data. -/
+
+/-- 1 if the due payments are consistent, 0 otherwise. -/
+@[export pp_dues_check]
+def duesCheck (l : List DuePayment) : UInt8 := if checkDues l then 1 else 0
+
+/-- The list with a new unpaid due payment at the front. -/
+@[export pp_dues_add]
+def duesAdd (l : List DuePayment) (contractId : UInt64) (amount dueDay : Int64) :
+    List DuePayment :=
+  addDue contractId.toNat amount.toInt dueDay.toInt l
 
 /-! Calendar dates. -/
 

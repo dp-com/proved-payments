@@ -12,11 +12,14 @@ reference for features.
 - `ProvedPayments/Payment.lean`: recording an actual payment, with carry-over
   to the contract's next due payment.
 - `ProvedPayments/Date.lean`: calendar dates and their day numbers.
+- `ProvedPayments/Store.lean`: what must hold of stored data, the check for
+  it, and adding a due payment.
 - `ProvedPayments/Ffi.lean`: the functions the shell calls. No logic.
 - `REQUIREMENTS.md`: the requirements in plain language, each linked to its
   theorem, and what is not covered by proofs.
-- `shell/`: Rust program that calls the Lean core. For now a command-line
-  demo; the window and database from the prototype are not ported yet.
+- `shell/`: Rust program that calls the Lean core. `src/core.rs` wraps the
+  core, `src/store.rs` is the SQLite database, `src/main.rs` is a command-line
+  interface. The window from the prototype is not ported yet.
 
 ## Check the proofs
 
@@ -28,12 +31,29 @@ A proof with a gap does not build. To see what a theorem rests on:
     #print axioms ProvedPayments.forecast_step' > /tmp/Check.lean
     lake env lean /tmp/Check.lean
 
-## Run the demo
+## Build and use
 
     lake build ProvedPayments:static
     cd shell
-    cargo run
     cargo test
+    cargo build
+
+The program is then `shell/target/debug/proved_payments_shell`. Called `pp`
+below:
+
+    pp balance 1000.00
+    pp contract Rent
+    pp contract Salary
+    pp due 1 -500.00 2027-01-10 January
+    pp due 2 2500.00 2027-01-27
+    pp forecast 2027-01-10 2027-01-27
+    pp pay 1 -700.00 2027-01-08 "bank transfer"
+    pp dues
+    pp payments
+
+Data is kept in `proved_payments.db` in the current directory, or in the file
+given with `--db FILE`. Amounts are stored as whole cents and dates as day
+numbers. Database files are ignored by git, so personal data is not committed.
 
 The shell links the Lean runtime from the local Lean toolchain, so it only
 runs on a machine with Lean installed. A self-contained binary is future work.

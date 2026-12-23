@@ -16,9 +16,10 @@ checks that the code satisfies every theorem.
 | 2026-12-22 | Unallocated credit is reported but not stored, and is not applied to due payments added later. |
 | 2026-12-22 | Two due payments of one contract on the same day are paid in their stored order. |
 | 2026-12-22 | R9 assumes no due payment is overpaid to begin with. Checking imported data against this is left for when import is built. |
+| 2026-12-23 | R13 to R17 (calendar dates) are accepted as written. |
+| 2026-12-23 | R18 to R22 (stored data) are accepted as written. |
 
-R1 to R12 are signed off. R13 to R17 (calendar dates) are a draft and
-**await sign-off**.
+R1 to R22 are signed off.
 
 ## Terms
 
@@ -82,14 +83,40 @@ century years not divisible by 400.
 
 Theorems are in `ProvedPayments/Date.lean`.
 
+## Stored data
+
+The database keeps the balance, the contracts, the due payments and a record
+of every actual payment. Stored due payments are **consistent** when no two
+have the same number and none is overpaid or paid in the wrong direction.
+
+| ID | Requirement | Example | Theorem |
+|---|---|---|---|
+| R18 | Data read from the database is checked, and the check accepts exactly the consistent data. Inconsistent data is refused and nothing is changed. | A file edited by hand so that rent of −500.00 shows −600.00 paid is refused when opened. | `checkDues_iff` |
+| R19 | Recording a payment keeps consistent data consistent. | After any payment, the database still opens. | `recordPayment_consistent` |
+| R20 | Recording a payment adds no due payment, removes none, and changes nothing about any of them except the amount paid. | Paying rent never changes a due date, an amount due, or which contract a due payment belongs to. | `recordPayment_keeps_terms` |
+| R21 | A new due payment gets a number no other due payment has. Adding it keeps consistent data consistent and leaves the existing due payments exactly as they were. | With due payments 1 to 4 stored, the next one is number 5. | `addDue_consistent` |
+| R22 | A new due payment starts unpaid, and changes the forecast by exactly its amount from its due day onwards. | Adding rent of −500.00 due on 2027-04-10 lowers every forecast from that day on by 500.00. | `addDue_forecast` |
+
+R18 removes the assumption behind R9: because every read is checked, R9 now
+holds for whatever is in the database.
+
+Theorems are in `ProvedPayments/Store.lean`.
+
 ## Not covered by proofs
 
-- The Rust shell, the window and the database.
+- The Rust shell and the window.
+- The database code in `shell/src/store.rs`: that SQLite stores what it is
+  given, that the shell writes back exactly what the core computed, and that
+  a payment is stored completely or not at all. These are covered by tests.
+- Contracts, descriptions and the record of actual payments, which the core
+  does not know about. The database itself refuses a due payment or actual
+  payment for a contract that does not exist.
+- Reading an amount from text such as `-500.00`.
 - The boundary in `ProvedPayments/Ffi.lean` and `shell/shim.c`: results are
   returned as 64-bit integers, which wrap around above roughly 9.2 × 10¹⁸
   cents.
 - Reading a date from text such as `2027-01-31`, which the shell does before
   the core checks that the date exists.
-- That stored data starts with no overpaid due payment, which R9 assumes.
 - That the shell updates the balance by the payment amount when it records a
-  payment. R12 states what holds if it does.
+  payment. R12 states what holds if it does. A balance too large to store is
+  refused.

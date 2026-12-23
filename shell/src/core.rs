@@ -29,6 +29,8 @@ extern "C" {
     fn pp_dues_amount(l: LeanObj, i: u64) -> i64;
     fn pp_dues_due_day(l: LeanObj, i: u64) -> i64;
     fn pp_dues_paid(l: LeanObj, i: u64) -> i64;
+    fn pp_dues_check(l: LeanObj) -> u8;
+    fn pp_dues_add(l: LeanObj, contract_id: u64, amount: i64, due_day: i64) -> LeanObj;
 
     fn pp_date_valid(y: i64, m: i64, d: i64) -> u8;
     fn pp_date_to_day(y: i64, m: i64, d: i64) -> i64;
@@ -174,6 +176,20 @@ pub fn record_payment(dues: &[DuePayment], contract_id: u64, amount: i64) -> Rec
     Recorded { dues: after.to_vec(), credit }
 }
 
+/// Whether the due payments are consistent: no two share an id, and none is
+/// overpaid or paid in the wrong direction.
+pub fn check(dues: &[DuePayment]) -> bool {
+    let l = LeanDues::new(dues);
+    unsafe { pp_dues_check(l.lend()) == 1 }
+}
+
+/// A new unpaid due payment for `dues`, under an id none of them uses.
+pub fn add_due(dues: &[DuePayment], contract_id: u64, amount: i64, due_day: i64) -> DuePayment {
+    let l = LeanDues::new(dues);
+    let after = LeanDues(unsafe { pp_dues_add(l.lend(), contract_id, amount, due_day) });
+    after.to_vec().swap_remove(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +279,24 @@ mod tests {
         let r = record_payment(&d, 1, 300);
         assert_eq!(r.credit, 300);
         assert_eq!(r.dues, d);
+    }
+
+    #[test]
+    fn check_refuses_overpaid_wrong_direction_and_duplicate_ids() {
+        assert!(check(&sample()));
+        assert!(check(&[]));
+        assert!(!check(&[due(1, 1, -50_000, 10, -50_001)])); // overpaid
+        assert!(!check(&[due(1, 1, -50_000, 10, 1)])); // wrong direction
+        assert!(!check(&[due(1, 1, 50_000, 10, -1)]));
+        assert!(!check(&[due(1, 1, -50_000, 10, 0), due(1, 2, 100, 11, 0)])); // same id
+    }
+
+    #[test]
+    fn added_due_payment_is_unpaid_with_a_fresh_id() {
+        let d = sample();
+        let p = add_due(&d, 2, 250_000, 58);
+        assert_eq!(p, due(5, 2, 250_000, 58, 0));
+        assert_eq!(add_due(&[], 7, -100, 3), due(1, 7, -100, 3, 0));
     }
 
     #[test]

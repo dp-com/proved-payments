@@ -1,0 +1,396 @@
+//! The database: one SQLite file.
+//!
+//! Amounts are stored as whole cents and dates as day numbers, exactly as the
+//! proved core uses them. Every read of the due payments goes through the
+//! core's consistency check, and every change is computed by the core and
+//! written in a single transaction.
+//!
+//! This file is not covered by proofs.
+
+use crate::core::{self, DuePayment};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use std::fmt;
+use std::path::Path;
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE account (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    balance_cents INTEGER NOT NULL
+);
+INSERT INTO account (id, balance_cents) VALUES (1, 0);
+
+CREATE TABLE contracts (
+    id          INTEGER PRIMARY KEY CHECK (id > 0),
+    description TEXT NOT NULL
+);
+
+CREATE TABLE due_payments (
+    id           INTEGER PRIMARY KEY CHECK (id > 0),
+    contract_id  INTEGER NOT NULL REFERENCES contracts(id),
+    amount_cents INTEGER NOT NULL,
+    due_day      INTEGER NOT NULL,
+    paid_cents   INTEGER NOT NULL,
+    description  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE actual_payments (
+    id           INTEGER PRIMARY KEY CHECK (id > 0),
+    contract_id  INTEGER NOT NULL REFERENCES contracts(id),
+    amount_cents INTEGER NOT NULL,
+    day          INTEGER NOT NULL,
+    credit_cents INTEGER NOT NULL,
+    description  TEXT NOT NULL DEFAULT ''
+);
+";
+
+#[derive(Debug)]
+pub enum Error {
+    Sql(rusqlite::Error),
+    /// The file is a database of another program or another version.
+    NotOurs(String),
+    /// The stored due payments fail the core's consistency check.
+    Inconsistent,
+    UnknownContract(u64),
+    /// The balance would not fit in the stored number.
+    TooLarge,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Sql(e) => write!(f, "database error: {e}"),
+            Error::NotOurs(why) => write!(f, "not a database of this program: {why}"),
+            Error::Inconsistent => write!(
+                f,
+                "the stored due payments are inconsistent (an id is used twice, or a \
+                 due payment is overpaid or paid in the wrong direction); nothing was changed"
+            ),
+            Error::UnknownContract(c) => write!(f, "there is no contract {c}"),
+            Error::TooLarge => write!(f, "the balance would be too large to store"),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Sql(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub struct Contract {
+    pub id: u64,
+    pub description: String,
+}
+
+/// A due payment together with its free-text description.
+pub struct StoredDue {
+    pub due: DuePayment,
+    pub description: String,
+}
+
+pub struct ActualPayment {
+    pub id: u64,
+    pub contract_id: u64,
+    pub amount: i64,
+    pub day: i64,
+    /// The part that could not be applied to any due payment.
+    pub credit: i64,
+    pub description: String,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Opens the database at `path`, creating it if the file does not exist.
+    pub fn open(path: &Path) -> Result<Store> {
+        Store::prepare(Connection::open(path)?)
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Store {
+        Store::prepare(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    fn prepare(mut conn: Connection) -> Result<Store> {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let tables: i64 =
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+        if version == 0 && tables == 0 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        } else if version != SCHEMA_VERSION {
+            return Err(Error::NotOurs(format!(
+                "expected format {SCHEMA_VERSION}, found {version}"
+            )));
+        }
+        let store = Store { conn };
+        store.dues()?; // refuse inconsistent data up front
+        Ok(store)
+    }
+
+    pub fn balance(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT balance_cents FROM account", [], |r| r.get(0))?)
+    }
+
+    /// Sets today's real balance.
+    pub fn set_balance(&self, cents: i64) -> Result<()> {
+        self.conn.execute("UPDATE account SET balance_cents = ?1", [cents])?;
+        Ok(())
+    }
+
+    pub fn add_contract(&self, description: &str) -> Result<u64> {
+        self.conn.execute("INSERT INTO contracts (description) VALUES (?1)", [description])?;
+        Ok(self.conn.last_insert_rowid() as u64)
+    }
+
+    pub fn contracts(&self) -> Result<Vec<Contract>> {
+        let mut stmt = self.conn.prepare("SELECT id, description FROM contracts ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Contract { id: r.get::<_, i64>(0)? as u64, description: r.get(1)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The stored due payments, ordered by due day. Fails if they are inconsistent.
+    pub fn stored_dues(&self) -> Result<Vec<StoredDue>> {
+        load_dues(&self.conn)
+    }
+
+    pub fn dues(&self) -> Result<Vec<DuePayment>> {
+        Ok(self.stored_dues()?.into_iter().map(|s| s.due).collect())
+    }
+
+    /// Expected balance at the end of `day`.
+    pub fn forecast(&self, day: i64) -> Result<i64> {
+        Ok(core::forecast(self.balance()?, &self.dues()?, day))
+    }
+
+    /// Adds an unpaid due payment and returns it.
+    pub fn add_due(
+        &mut self,
+        contract_id: u64,
+        amount: i64,
+        due_day: i64,
+        description: &str,
+    ) -> Result<DuePayment> {
+        let tx = self.conn.transaction()?;
+        require_contract(&tx, contract_id)?;
+        let dues: Vec<DuePayment> = load_dues(&tx)?.into_iter().map(|s| s.due).collect();
+        let new = core::add_due(&dues, contract_id, amount, due_day);
+        tx.execute(
+            "INSERT INTO due_payments (id, contract_id, amount_cents, due_day, paid_cents, description)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![new.id as i64, new.contract_id as i64, new.amount, new.due_day, new.paid, description],
+        )?;
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// Records an actual payment: applies it to the contract's due payments,
+    /// moves the balance by the same amount and keeps a record of it. Returns
+    /// the unallocated credit. Either all of this is stored or none of it.
+    pub fn pay(&mut self, contract_id: u64, amount: i64, day: i64, description: &str) -> Result<i64> {
+        let tx = self.conn.transaction()?;
+        require_contract(&tx, contract_id)?;
+        let dues: Vec<DuePayment> = load_dues(&tx)?.into_iter().map(|s| s.due).collect();
+        let recorded = core::record_payment(&dues, contract_id, amount);
+
+        // The core changes nothing but paid amounts (R20), so writing those back by id is enough.
+        assert_eq!(recorded.dues.len(), dues.len());
+        for p in &recorded.dues {
+            let n = tx.execute(
+                "UPDATE due_payments SET paid_cents = ?1 WHERE id = ?2",
+                params![p.paid, p.id as i64],
+            )?;
+            assert_eq!(n, 1);
+        }
+        let balance: i64 = tx.query_row("SELECT balance_cents FROM account", [], |r| r.get(0))?;
+        let balance = balance.checked_add(amount).ok_or(Error::TooLarge)?;
+        tx.execute("UPDATE account SET balance_cents = ?1", [balance])?;
+        tx.execute(
+            "INSERT INTO actual_payments (contract_id, amount_cents, day, credit_cents, description)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![contract_id as i64, amount, day, recorded.credit, description],
+        )?;
+        tx.commit()?;
+        Ok(recorded.credit)
+    }
+
+    /// The recorded actual payments, oldest first.
+    pub fn payments(&self) -> Result<Vec<ActualPayment>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, contract_id, amount_cents, day, credit_cents, description
+             FROM actual_payments ORDER BY day, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ActualPayment {
+                id: r.get::<_, i64>(0)? as u64,
+                contract_id: r.get::<_, i64>(1)? as u64,
+                amount: r.get(2)?,
+                day: r.get(3)?,
+                credit: r.get(4)?,
+                description: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+fn require_contract(tx: &Transaction, contract_id: u64) -> Result<()> {
+    tx.query_row("SELECT 1 FROM contracts WHERE id = ?1", [contract_id as i64], |_| Ok(()))
+        .optional()?
+        .ok_or(Error::UnknownContract(contract_id))
+}
+
+fn load_dues(conn: &Connection) -> Result<Vec<StoredDue>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, contract_id, amount_cents, due_day, paid_cents, description
+         FROM due_payments ORDER BY due_day, id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(StoredDue {
+            due: DuePayment {
+                id: r.get::<_, i64>(0)? as u64,
+                contract_id: r.get::<_, i64>(1)? as u64,
+                amount: r.get(2)?,
+                due_day: r.get(3)?,
+                paid: r.get(4)?,
+            },
+            description: r.get(5)?,
+        })
+    })?;
+    let stored: Vec<StoredDue> = rows.collect::<rusqlite::Result<_>>()?;
+    let dues: Vec<DuePayment> = stored.iter().map(|s| s.due.clone()).collect();
+    if core::check(&dues) {
+        Ok(stored)
+    } else {
+        Err(Error::Inconsistent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rent on days 10, 40 and 70; a salary on day 27; balance 1000.00.
+    fn sample() -> Store {
+        let mut s = Store::in_memory();
+        s.set_balance(100_000).unwrap();
+        let rent = s.add_contract("Rent").unwrap();
+        let salary = s.add_contract("Salary").unwrap();
+        s.add_due(rent, -50_000, 10, "January").unwrap();
+        s.add_due(salary, 250_000, 27, "").unwrap();
+        s.add_due(rent, -50_000, 40, "February").unwrap();
+        s.add_due(rent, -50_000, 70, "March").unwrap();
+        s
+    }
+
+    #[test]
+    fn new_database_is_empty() {
+        let s = Store::in_memory();
+        assert_eq!(s.balance().unwrap(), 0);
+        assert!(s.dues().unwrap().is_empty());
+        assert_eq!(s.forecast(1_000).unwrap(), 0);
+    }
+
+    #[test]
+    fn forecast_reads_stored_data() {
+        let s = sample();
+        assert_eq!(s.forecast(9).unwrap(), 100_000);
+        assert_eq!(s.forecast(10).unwrap(), 50_000);
+        assert_eq!(s.forecast(27).unwrap(), 300_000);
+        assert_eq!(s.forecast(70).unwrap(), 200_000);
+    }
+
+    #[test]
+    fn paying_updates_dues_balance_and_history_together() {
+        let mut s = sample();
+        let before = s.forecast(70).unwrap();
+        assert_eq!(s.pay(1, -70_000, 12, "bank transfer").unwrap(), 0);
+
+        assert_eq!(s.balance().unwrap(), 30_000);
+        let paid: Vec<(u64, i64)> = s.dues().unwrap().iter().map(|p| (p.id, p.paid)).collect();
+        assert_eq!(paid, vec![(1, -50_000), (2, 0), (3, -20_000), (4, 0)]);
+        assert_eq!(s.forecast(70).unwrap(), before);
+
+        let h = s.payments().unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!((h[0].contract_id, h[0].amount, h[0].day, h[0].credit), (1, -70_000, 12, 0));
+        assert_eq!(h[0].description, "bank transfer");
+
+        // Descriptions and terms are untouched.
+        let d = s.stored_dues().unwrap();
+        assert_eq!(d[2].description, "February");
+        assert_eq!((d[2].due.amount, d[2].due.due_day, d[2].due.contract_id), (-50_000, 40, 1));
+    }
+
+    #[test]
+    fn credit_is_recorded_with_the_payment() {
+        let mut s = sample();
+        assert_eq!(s.pay(1, -170_000, 12, "").unwrap(), -20_000);
+        assert_eq!(s.payments().unwrap()[0].credit, -20_000);
+        assert_eq!(s.balance().unwrap(), -70_000);
+    }
+
+    #[test]
+    fn unknown_contract_changes_nothing() {
+        let mut s = sample();
+        assert!(matches!(s.pay(9, -100, 1, ""), Err(Error::UnknownContract(9))));
+        assert!(matches!(s.add_due(9, -100, 1, ""), Err(Error::UnknownContract(9))));
+        assert_eq!(s.balance().unwrap(), 100_000);
+        assert_eq!(s.dues().unwrap().len(), 4);
+        assert!(s.payments().unwrap().is_empty());
+    }
+
+    #[test]
+    fn balance_overflow_changes_nothing() {
+        let mut s = sample();
+        s.set_balance(i64::MAX).unwrap();
+        assert!(matches!(s.pay(2, 1, 1, ""), Err(Error::TooLarge)));
+        assert_eq!(s.dues().unwrap().iter().map(|p| p.paid).sum::<i64>(), 0);
+        assert!(s.payments().unwrap().is_empty());
+    }
+
+    #[test]
+    fn data_survives_reopening_and_tampered_data_is_refused() {
+        let dir = std::env::temp_dir().join(format!("pp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut s = Store::open(&path).unwrap();
+            s.set_balance(5_000).unwrap();
+            let c = s.add_contract("Rent").unwrap();
+            s.add_due(c, -50_000, 10, "").unwrap();
+            s.pay(c, -10_000, 3, "").unwrap();
+        }
+        {
+            let s = Store::open(&path).unwrap();
+            assert_eq!(s.balance().unwrap(), -5_000);
+            assert_eq!(s.dues().unwrap()[0].paid, -10_000);
+        }
+        // Someone edits the file by hand and overpays the due payment.
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE due_payments SET paid_cents = -60000", [])
+            .unwrap();
+        assert!(matches!(Store::open(&path), Err(Error::Inconsistent)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn foreign_files_are_refused() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE other (x)").unwrap();
+        assert!(matches!(Store::prepare(conn), Err(Error::NotOurs(_))));
+    }
+}
