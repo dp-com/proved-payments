@@ -16,6 +16,7 @@ reference for features.
   it, and adding a due payment.
 - `ProvedPayments/Change.lean`: changing and removing due payments.
 - `ProvedPayments/Undo.lean`: the parts of a payment and undoing a payment.
+- `ProvedPayments/Recurring.lean`: entering many due payments on a schedule.
 - `ProvedPayments/Ffi.lean`: the functions the shell calls. No logic.
 - `REQUIREMENTS.md`: the requirements in plain language, each linked to its
   theorem, and what is not covered by proofs.
@@ -63,6 +64,7 @@ The same actions are available as commands:
     pp payments
     pp due edit 2 2600.00 2027-01-28
     pp due delete 2
+    pp due repeat 1 -500.00 2027-01-31 12 month "Rent 2027"
     pp contract rename 1 "Flat rent"
     pp pay edit 1 1 -500.00 2027-01-08 "corrected"
     pp pay undo 1

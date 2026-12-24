@@ -2,7 +2,7 @@
 
 use crate::core::Date;
 use crate::store::{self, Store};
-use crate::text::{amount, day, money};
+use crate::text::{amount, date, day, every, money};
 use std::path::Path;
 
 const USAGE: &str = "\
@@ -17,6 +17,8 @@ Without a command, the window opens.
   contract delete CONTRACT             delete a contract that is not in use
   contracts                            list contracts
   due CONTRACT AMOUNT DATE [NOTE]      add a due payment
+  due repeat CONTRACT AMOUNT DATE COUNT EVERY [NOTE]
+                                       add COUNT due payments, the first on DATE
   due edit ID AMOUNT DATE [NOTE]       change a due payment's amount and date
   due delete ID                        delete a due payment nothing was paid on
   dues                                 list due payments
@@ -29,6 +31,8 @@ Without a command, the window opens.
 
 AMOUNT is like 2500.00 (money in) or -500.00 (money out). DATE is YYYY-MM-DD.
 CONTRACT is the number shown by `contracts`.
+EVERY is day, week, month or year, or with a number in front: 2weeks, 3months.
+A monthly payment on the 31st falls on the last day of shorter months.
 The database is proved_payments.db in the current directory unless --db is given.";
 
 fn contract(s: &str) -> Result<u64, String> {
@@ -63,6 +67,14 @@ pub fn run(db: &Path, args: &[&str]) -> Result<(), String> {
         ["due", "edit", id, a, d, note @ ..] if note.len() <= 1 => {
             let p = s.edit_due(number(id)?, amount(a)?, day(d)?, note.first().copied()).map_err(e)?;
             println!("Due payment {}: {} on {}", p.id, money(p.amount), Date::from_day(p.due_day));
+        }
+        ["due", "repeat", c, a, d, count, ev, note @ ..] if note.len() <= 1 => {
+            let note = note.first().copied().unwrap_or("");
+            let count: u64 = count.parse().map_err(|_| format!("`{count}` is not a number of payments"))?;
+            let new = s.add_recurring(contract(c)?, amount(a)?, date(d)?, every(ev)?, count, note).map_err(e)?;
+            for p in &new {
+                println!("Due payment {}: {} on {}", p.id, money(p.amount), Date::from_day(p.due_day));
+            }
         }
         ["due", "delete", id] => {
             s.delete_due(number(id)?).map_err(e)?;

@@ -20,8 +20,9 @@ checks that the code satisfies every theorem.
 | 2026-12-23 | R18 to R22 (stored data) are accepted as written. |
 | 2026-12-24 | R23 to R26 (changing and removing due payments) are accepted as written. |
 | 2026-12-24 | R27 to R31 (undoing an actual payment) are accepted as written. |
+| 2026-12-24 | R32 to R37 (recurring due payments) are accepted as written. |
 
-R1 to R31 are signed off.
+R1 to R37 are signed off.
 
 ## Terms
 
@@ -136,6 +137,25 @@ with the new details.
 
 Theorems are in `ProvedPayments/Undo.lean`.
 
+## Recurring due payments
+
+Many due payments can be entered at once: the same contract and amount, a
+first date, how many, and an interval in days, weeks, months or years. A
+week is 7 days and a year is 12 months. A schedule in months keeps the day of
+the month of the first date; in a month too short for it the payment falls on
+the last day of that month, and later months go back to the original day.
+
+| ID | Requirement | Example | Theorem |
+|---|---|---|---|
+| R32 | The date a number of months after a date exists, lies exactly that many months later in the calendar, and has the same day of the month, or the last day of its month if that month is shorter. Zero months later is the date itself. | One month after 2027-01-31 is 2027-02-28. Two months after is 2027-03-31. One year after 2028-02-29 is 2029-02-28. | `addMonths_spec` |
+| R33 | A schedule in months has exactly the number of payments asked for; each is the step times its position months after the first date; each is on a later day than the one before. | 4 payments every month from 2027-01-31: 01-31, 02-28, 03-31, 04-30. | `monthlyDays_spec` |
+| R34 | A schedule in days has exactly the number of payments asked for, and each is the step times its position days after the first day. | 3 payments every 14 days from 2027-01-01: 01-01, 01-15, 01-29. | `everyDays_spec` |
+| R35 | Adding the due payments of a schedule keeps consistent data consistent, leaves the existing due payments exactly as they were, and adds exactly one unpaid due payment per scheduled day, each for the given contract and amount. | 12 monthly rents of −500.00 add 12 due payments with 0.00 paid; nothing already stored changes. | `addDues_spec` |
+| R36 | Adding the due payments of a schedule changes the forecast for a day by the amount, once for each scheduled day on or before it. | After adding 12 monthly rents of −500.00 from 2027-01-31, the forecast for 2027-03-01 is 1000.00 lower and the forecast for 2027-12-31 is 6000.00 lower. | `addDues_forecast` |
+| R37 | A recurring entry is accepted exactly when its first date exists, its interval is at least one and it asks for at least one payment. An accepted entry adds the due payments of its schedule and nothing else. | A first date of 2027-02-30, an interval of 0, or 0 payments is refused. | `addRecurring_spec` |
+
+Theorems are in `ProvedPayments/Recurring.lean`.
+
 ## Not covered by proofs
 
 - The Rust shell and the window: that the window shows the numbers the core
@@ -165,6 +185,12 @@ Theorems are in `ProvedPayments/Undo.lean`.
 - The boundary in `ProvedPayments/Ffi.lean` and `shell/shim.c`: results are
   returned as 64-bit integers, which wrap around above roughly 9.2 × 10¹⁸
   cents.
+- For recurring entries: that a week is 7 days and a year is 12 months (the
+  shell multiplies), the limit of 600 due payments per entry, that the shell
+  stores all the due payments the core computed or none, and that all get
+  the same note. Covered by tests. Weekends and public holidays are not
+  taken into account. The due payments of one entry are not linked to each
+  other afterwards: each is changed or removed on its own.
 - Reading a date from text such as `2027-01-31`, which the shell does before
   the core checks that the date exists.
 - That the shell updates the balance by the payment amount when it records a

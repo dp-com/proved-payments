@@ -35,6 +35,8 @@ extern "C" {
     fn pp_dues_remove(l: LeanObj, id: u64) -> LeanObj;
     fn pp_dues_edit_ok(l: LeanObj, id: u64, amount: i64, due_day: i64) -> u8;
     fn pp_dues_edit(l: LeanObj, id: u64, amount: i64, due_day: i64) -> LeanObj;
+    fn pp_recurring_ok(l: LeanObj, contract_id: u64, amount: i64, monthly: u8, y: i64, m: i64, d: i64, step: u64, count: u64) -> u8;
+    fn pp_recurring_add(l: LeanObj, contract_id: u64, amount: i64, monthly: u8, y: i64, m: i64, d: i64, step: u64, count: u64) -> LeanObj;
     fn pp_payment_parts(l: LeanObj, contract_id: u64, x: i64) -> LeanObj;
     fn pp_parts_empty(unit: LeanObj) -> LeanObj;
     fn pp_parts_push(l: LeanObj, due_id: u64, cents: i64) -> LeanObj;
@@ -279,9 +281,87 @@ pub fn edit_due(dues: &[DuePayment], id: u64, amount: i64, due_day: i64) -> Opti
     Some(LeanDues(unsafe { pp_dues_edit(l.lend(), id, amount, due_day) }).to_vec())
 }
 
+/// How often a recurring due payment repeats.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Every {
+    Days(u64),
+    Weeks(u64),
+    Months(u64),
+    Years(u64),
+}
+
+impl Every {
+    /// Whether the core counts in months (otherwise days), and the step.
+    /// A week is 7 days and a year is 12 months.
+    fn step(self) -> Option<(bool, u64)> {
+        Some(match self {
+            Every::Days(n) => (false, n),
+            Every::Weeks(n) => (false, n.checked_mul(7)?),
+            Every::Months(n) => (true, n),
+            Every::Years(n) => (true, n.checked_mul(12)?),
+        })
+    }
+}
+
+/// `count` new unpaid due payments for `dues`, the first on `start` and the
+/// rest following at the given interval, in date order. `None` if `start`
+/// does not exist, or the interval or `count` is zero.
+pub fn add_recurring(
+    dues: &[DuePayment],
+    contract_id: u64,
+    amount: i64,
+    start: Date,
+    every: Every,
+    count: u64,
+) -> Option<Vec<DuePayment>> {
+    let (monthly, step) = every.step()?;
+    let monthly = monthly as u8;
+    let l = LeanDues::new(dues);
+    let (y, m, d) = (start.year, start.month, start.day);
+    if unsafe { pp_recurring_ok(l.lend(), contract_id, amount, monthly, y, m, d, step, count) } != 1 {
+        return None;
+    }
+    let after =
+        LeanDues(unsafe { pp_recurring_add(l.lend(), contract_id, amount, monthly, y, m, d, step, count) });
+    // The core puts the new due payments in front, the last one first (R35).
+    let mut new = after.to_vec();
+    new.truncate(count as usize);
+    new.reverse();
+    Some(new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recurring_dates_keep_the_day_of_the_month() {
+        let date = |y, m, d| Date { year: y, month: m, day: d };
+        let days = |start, every, count| -> Vec<String> {
+            add_recurring(&[], 1, -50_000, start, every, count)
+                .unwrap()
+                .iter()
+                .map(|p| Date::from_day(p.due_day).to_string())
+                .collect()
+        };
+        assert_eq!(
+            days(date(2027, 11, 30), Every::Months(1), 5),
+            ["2027-11-30", "2027-12-30", "2028-01-30", "2028-02-29", "2028-03-30"]
+        );
+        assert_eq!(days(date(2027, 1, 31), Every::Months(1), 3), ["2027-01-31", "2027-02-28", "2027-03-31"]);
+        assert_eq!(days(date(2028, 2, 29), Every::Years(1), 2), ["2028-02-29", "2029-02-28"]);
+        assert_eq!(days(date(2027, 1, 1), Every::Weeks(2), 3), ["2027-01-01", "2027-01-15", "2027-01-29"]);
+        assert_eq!(days(date(2027, 12, 31), Every::Days(1), 2), ["2027-12-31", "2028-01-01"]);
+
+        let existing = [due(4, 1, -100, 3, -100)];
+        let new = add_recurring(&existing, 2, 250_000, date(2027, 1, 27), Every::Months(3), 2).unwrap();
+        assert_eq!(new.iter().map(|p| p.id).collect::<Vec<_>>(), [5, 6]);
+        assert!(new.iter().all(|p| p.contract_id == 2 && p.amount == 250_000 && p.paid == 0));
+
+        assert!(add_recurring(&[], 1, -100, date(2027, 2, 30), Every::Months(1), 3).is_none());
+        assert!(add_recurring(&[], 1, -100, date(2027, 1, 1), Every::Months(0), 3).is_none());
+        assert!(add_recurring(&[], 1, -100, date(2027, 1, 1), Every::Days(1), 0).is_none());
+    }
 
     fn due(id: u64, contract_id: u64, amount: i64, due_day: i64, paid: i64) -> DuePayment {
         DuePayment { id, contract_id, amount, due_day, paid }

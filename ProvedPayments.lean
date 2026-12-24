@@ -5,4 +5,5 @@ import ProvedPayments.Date
 import ProvedPayments.Store
 import ProvedPayments.Change
 import ProvedPayments.Undo
+import ProvedPayments.Recurring
 import ProvedPayments.Ffi

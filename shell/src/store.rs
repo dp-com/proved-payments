@@ -7,12 +7,15 @@
 //!
 //! This file is not covered by proofs.
 
-use crate::core::{self, DuePayment};
+use crate::core::{self, Date, DuePayment, Every};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::fmt;
 use std::path::Path;
 
 const SCHEMA_VERSION: i64 = 2;
+
+/// The most due payments one recurring entry may add.
+pub const MAX_RECURRING: u64 = 600;
 
 const SCHEMA: &str = "
 CREATE TABLE account (
@@ -250,6 +253,44 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![new.id as i64, new.contract_id as i64, new.amount, new.due_day, new.paid, description],
         )?;
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// Adds `count` unpaid due payments, the first on `start` and the rest at
+    /// the given interval, all with the same note. All are stored or none.
+    pub fn add_recurring(
+        &mut self,
+        contract_id: u64,
+        amount: i64,
+        start: Date,
+        every: Every,
+        count: u64,
+        description: &str,
+    ) -> Result<Vec<DuePayment>> {
+        if count > MAX_RECURRING {
+            return Err(Error::Refused(format!(
+                "At most {MAX_RECURRING} due payments can be added at once."
+            )));
+        }
+        let tx = self.conn.transaction()?;
+        require_contract(&tx, contract_id)?;
+        let dues: Vec<DuePayment> = load_dues(&tx)?.into_iter().map(|s| s.due).collect();
+        let Some(new) = core::add_recurring(&dues, contract_id, amount, start, every, count) else {
+            return Err(Error::Refused(
+                "A repeated due payment needs a first date that exists, at least one payment, \
+                 and an interval of at least one."
+                    .into(),
+            ));
+        };
+        assert_eq!(new.len() as u64, count);
+        for p in &new {
+            tx.execute(
+                "INSERT INTO due_payments (id, contract_id, amount_cents, due_day, paid_cents, description)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![p.id as i64, p.contract_id as i64, p.amount, p.due_day, p.paid, description],
+            )?;
+        }
         tx.commit()?;
         Ok(new)
     }
@@ -555,6 +596,34 @@ mod tests {
         let d = s.stored_dues().unwrap();
         assert_eq!(d[2].description, "February");
         assert_eq!((d[2].due.amount, d[2].due.due_day, d[2].due.contract_id), (-50_000, 40, 1));
+    }
+
+    #[test]
+    fn recurring_due_payments_are_added_together_or_not_at_all() {
+        let mut s = sample();
+        let before = s.stored_dues().unwrap().len();
+        let forecast_before = s.forecast(100_000).unwrap();
+        let start = Date { year: 2027, month: 1, day: 31 };
+        let new = s.add_recurring(1, -50_000, start, Every::Months(1), 12, "Rent 2027").unwrap();
+        assert_eq!(new.len(), 12);
+        let stored = s.stored_dues().unwrap();
+        assert_eq!(stored.len(), before + 12);
+        let added: Vec<_> = stored.iter().filter(|d| d.description == "Rent 2027").collect();
+        assert_eq!(added.len(), 12);
+        assert!(added.iter().all(|d| d.due.contract_id == 1 && d.due.amount == -50_000 && d.due.paid == 0));
+        assert_eq!(Date::from_day(added[1].due.due_day).to_string(), "2027-02-28");
+        assert_eq!(Date::from_day(added[11].due.due_day).to_string(), "2027-12-31");
+        assert_eq!(s.forecast(100_000).unwrap(), forecast_before - 12 * 50_000);
+
+        // Refused entries store nothing.
+        let n = stored.len();
+        let bad = Date { year: 2027, month: 2, day: 30 };
+        assert!(matches!(s.add_recurring(1, -100, bad, Every::Months(1), 3, ""), Err(Error::Refused(_))));
+        assert!(matches!(s.add_recurring(1, -100, start, Every::Months(0), 3, ""), Err(Error::Refused(_))));
+        assert!(matches!(s.add_recurring(1, -100, start, Every::Days(1), 0, ""), Err(Error::Refused(_))));
+        assert!(matches!(s.add_recurring(1, -100, start, Every::Days(1), MAX_RECURRING + 1, ""), Err(Error::Refused(_))));
+        assert!(matches!(s.add_recurring(9, -100, start, Every::Days(1), 2, ""), Err(Error::UnknownContract(9))));
+        assert_eq!(s.stored_dues().unwrap().len(), n);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import ProvedPayments.Payment
 import ProvedPayments.Date
 import ProvedPayments.Undo
+import ProvedPayments.Recurring
 
 /-!
 # Boundary to the shell
@@ -142,6 +143,23 @@ def undoOk (parts : List Part) (l : List DuePayment) : UInt8 :=
 @[export pp_undo]
 def undoFfi (parts : List Part) (l : List DuePayment) : List DuePayment :=
   (undoPayment parts l).getD l
+
+/-! Recurring due payments. `monthly` is 1 for a step in months, 0 for a step
+in days. -/
+
+@[export pp_recurring_ok]
+def recurringOk (l : List DuePayment) (contractId : UInt64) (amount : Int64)
+    (monthly : UInt8) (y m d : Int64) (step count : UInt64) : UInt8 :=
+  if (addRecurring contractId.toNat amount.toInt (monthly != 0)
+    (Date.mk y.toInt m.toInt d.toInt) step.toNat count.toNat l).isSome then 1 else 0
+
+/-- The list with the new due payments in front, the last one first; the list
+as it was if the entry is refused. -/
+@[export pp_recurring_add]
+def recurringAdd (l : List DuePayment) (contractId : UInt64) (amount : Int64)
+    (monthly : UInt8) (y m d : Int64) (step count : UInt64) : List DuePayment :=
+  (addRecurring contractId.toNat amount.toInt (monthly != 0)
+    (Date.mk y.toInt m.toInt d.toInt) step.toNat count.toNat l).getD l
 
 /-! Calendar dates. -/
 

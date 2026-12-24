@@ -4,7 +4,7 @@
 //! through `Store`, which lets the core compute it. There is no way to edit
 //! stored data directly from the window.
 
-use crate::core::{self, Date, DuePayment};
+use crate::core::{self, Date, DuePayment, Every};
 use crate::store::{ActualPayment, Contract, Store, StoredDue};
 use crate::text::{self, money};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Rounding, Vec2};
@@ -66,6 +66,53 @@ impl EntryForm {
     }
 }
 
+/// The unit of the interval of a repeated due payment.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Unit {
+    Days,
+    Weeks,
+    Months,
+    Years,
+}
+
+const UNITS: [(Unit, &str); 4] =
+    [(Unit::Days, "days"), (Unit::Weeks, "weeks"), (Unit::Months, "months"), (Unit::Years, "years")];
+
+/// The fields for repeating a due payment.
+struct RepeatForm {
+    on: bool,
+    count: String,
+    step: String,
+    unit: Unit,
+}
+
+impl RepeatForm {
+    fn new() -> Self {
+        RepeatForm { on: false, count: "12".into(), step: "1".into(), unit: Unit::Months }
+    }
+
+    /// How many payments, and how far apart.
+    fn read(&self) -> Result<(u64, Every), String> {
+        let count: u64 = self
+            .count
+            .trim()
+            .parse()
+            .map_err(|_| "Enter how many payments as a whole number.".to_string())?;
+        let step: u64 = self
+            .step
+            .trim()
+            .parse()
+            .map_err(|_| "Enter the interval as a whole number.".to_string())?;
+        let every = match self.unit {
+            Unit::Days => Every::Days(step),
+            Unit::Weeks => Every::Weeks(step),
+            Unit::Months => Every::Months(step),
+            Unit::Years => Every::Years(step),
+        };
+        Ok((count, every))
+    }
+}
+
 /// What a click in a table row or form asks for.
 enum Click {
     Submit,
@@ -110,6 +157,7 @@ pub struct App {
     balance_text: String,
     contract_text: String,
     due_form: EntryForm,
+    repeat: RepeatForm,
     pay_form: EntryForm,
     forecast_date: String,
     /// The due payment being edited in the form, if any.
@@ -140,6 +188,7 @@ impl App {
             balance_text: String::new(),
             contract_text: String::new(),
             due_form: EntryForm::new(today),
+            repeat: RepeatForm::new(),
             pay_form: EntryForm::new(today),
             forecast_date: Date::from_day(today).to_string(),
             editing_due: None,
@@ -258,6 +307,7 @@ impl App {
     /// Adds a due payment, or saves the one being edited.
     fn save_due(&mut self) {
         match self.editing_due {
+            None if self.repeat.on => self.add_recurring(),
             None => self.add_due(),
             Some(id) => {
                 let outcome = self.due_form.read().and_then(|(_, cents, day)| {
@@ -299,6 +349,45 @@ impl App {
             Ok(format!("Added due payment {}: {} on {}.", p.id, money(p.amount), Date::from_day(p.due_day)))
         });
         self.finish(outcome);
+    }
+
+    fn add_recurring(&mut self) {
+        let outcome = self.due_form.read().and_then(|(contract, cents, _)| {
+            let start = text::date(self.due_form.date.trim())?;
+            let (count, every) = self.repeat.read()?;
+            let new = self
+                .store
+                .add_recurring(contract, cents, start, every, count, self.due_form.note.trim())
+                .map_err(|e| e.to_string())?;
+            self.due_form.amount.clear();
+            self.due_form.note.clear();
+            self.repeat.on = false;
+            let (first, last) = (new[0].due_day, new[new.len() - 1].due_day);
+            Ok(format!(
+                "Added {} due payments of {}, from {} to {}.",
+                new.len(),
+                money(cents),
+                Date::from_day(first),
+                Date::from_day(last)
+            ))
+        });
+        self.finish(outcome);
+    }
+
+    /// The dates the repeat fields would give, as text for the form.
+    fn repeat_preview(&self) -> Option<String> {
+        let start = text::date(self.due_form.date.trim()).ok()?;
+        let (count, every) = self.repeat.read().ok()?;
+        if count > crate::store::MAX_RECURRING {
+            return None;
+        }
+        let new = core::add_recurring(&[], 0, 0, start, every, count)?;
+        let day = |i: usize| Date::from_day(new[i].due_day).to_string();
+        Some(match new.len() {
+            1 => format!("One payment, on {}.", day(0)),
+            2 => format!("On {} and {}.", day(0), day(1)),
+            n => format!("On {}, {}, … the last on {}.", day(0), day(1), day(n - 1)),
+        })
     }
 
     /// Puts an actual payment into the form for correcting.
@@ -536,7 +625,13 @@ impl App {
         title(ui, "Due payments");
         let mut click = None;
         let editing = self.editing_due.is_some();
-        let button = if editing { "Save changes" } else { "Add due payment" };
+        let button = if editing {
+            "Save changes"
+        } else if self.repeat.on {
+            "Add due payments"
+        } else {
+            "Add due payment"
+        };
         if let Some(id) = self.editing_due {
             ui.label(RichText::new(format!("Changing due payment {id}. Its contract stays the same.")).color(ACCENT));
             ui.add_space(4.0);
@@ -545,6 +640,25 @@ impl App {
             Some(Click::Submit) => self.save_due(),
             Some(Click::Cancel) => self.cancel_edit_due(),
             _ => {}
+        }
+        if !editing && !self.contracts.is_empty() {
+            let preview = if self.repeat.on { self.repeat_preview() } else { None };
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.checkbox(&mut self.repeat.on, "Repeat");
+                if self.repeat.on {
+                    ui.add(egui::TextEdit::singleline(&mut self.repeat.count).desired_width(36.0));
+                    ui.label("payments, one every");
+                    ui.add(egui::TextEdit::singleline(&mut self.repeat.step).desired_width(28.0));
+                    let chosen = UNITS.iter().find(|(u, _)| *u == self.repeat.unit).map_or("", |(_, n)| *n);
+                    egui::ComboBox::from_id_source("repeat_unit").selected_text(chosen).width(80.0).show_ui(ui, |ui| {
+                        for (unit, name) in UNITS {
+                            ui.selectable_value(&mut self.repeat.unit, unit, name);
+                        }
+                    });
+                    ui.label(RichText::new(preview.unwrap_or_default()).color(MUTED));
+                }
+            });
         }
         ui.add_space(12.0);
         TableBuilder::new(ui)
@@ -847,6 +961,7 @@ impl App {
         let Ok(path) = std::env::var("PP_SCREENSHOT") else { return };
         self.frames += 1;
         if self.frames == 1 {
+            self.repeat.on = std::env::var("PP_REPEAT").is_ok();
             if let Some(n) = std::env::var("PP_TAB").ok().and_then(|t| t.parse::<usize>().ok()) {
                 self.tab = TABS[n % TABS.len()].0;
             }
@@ -1011,6 +1126,40 @@ mod tests {
         assert_eq!(app.payments.len(), 1);
         assert_eq!(app.overdue, 0);
         assert!(app.pay_form.amount.is_empty());
+    }
+
+    #[test]
+    fn repeated_due_payments_can_be_added_from_the_window() {
+        let mut app = app();
+        let before = app.dues.len();
+        app.due_form = EntryForm {
+            contract: Some(1),
+            amount: "500".into(),
+            date: "2027-01-31".into(),
+            note: "Rent 2027".into(),
+            ..EntryForm::new(TODAY)
+        };
+        app.repeat = RepeatForm { on: true, count: "3".into(), step: "1".into(), unit: Unit::Months };
+        assert_eq!(app.repeat_preview().unwrap(), "On 2027-01-31, 2027-02-28, … the last on 2027-03-31.");
+        app.save_due();
+        assert!(!failed(&app));
+        assert_eq!(app.message.as_ref().unwrap().1, "Added 3 due payments of -500.00, from 2027-01-31 to 2027-03-31.");
+        assert_eq!(app.dues.len(), before + 3);
+        assert!(!app.repeat.on);
+
+        // A bad count or a date that does not exist stores nothing.
+        app.due_form.amount = "500".into();
+        app.repeat = RepeatForm { on: true, count: "many".into(), ..RepeatForm::new() };
+        app.save_due();
+        assert!(failed(&app));
+        app.repeat = RepeatForm { on: true, count: "0".into(), ..RepeatForm::new() };
+        app.save_due();
+        assert!(failed(&app));
+        app.due_form.date = "2027-02-30".into();
+        app.repeat = RepeatForm { on: true, ..RepeatForm::new() };
+        app.save_due();
+        assert!(failed(&app));
+        assert_eq!(app.dues.len(), before + 3);
     }
 
     #[test]
