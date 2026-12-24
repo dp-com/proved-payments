@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::fmt;
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE account (
@@ -41,7 +41,26 @@ CREATE TABLE actual_payments (
     amount_cents INTEGER NOT NULL,
     day          INTEGER NOT NULL,
     credit_cents INTEGER NOT NULL,
-    description  TEXT NOT NULL DEFAULT ''
+    description  TEXT NOT NULL DEFAULT '',
+    parts_known  INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE payment_parts (
+    payment_id INTEGER NOT NULL REFERENCES actual_payments(id),
+    due_id     INTEGER NOT NULL REFERENCES due_payments(id),
+    cents      INTEGER NOT NULL
+);
+";
+
+/// Brings a database of format 1 to format 2. Payments recorded before did
+/// not store their parts, so they are marked and cannot be undone.
+const UPGRADE_1_TO_2: &str = "
+ALTER TABLE actual_payments ADD COLUMN parts_known INTEGER NOT NULL DEFAULT 1;
+UPDATE actual_payments SET parts_known = 0;
+CREATE TABLE payment_parts (
+    payment_id INTEGER NOT NULL REFERENCES actual_payments(id),
+    due_id     INTEGER NOT NULL REFERENCES due_payments(id),
+    cents      INTEGER NOT NULL
 );
 ";
 
@@ -105,6 +124,8 @@ pub struct ActualPayment {
     /// The part that could not be applied to any due payment.
     pub credit: i64,
     pub description: String,
+    /// False for payments recorded before parts were stored.
+    pub can_undo: bool,
 }
 
 pub struct Store {
@@ -130,6 +151,11 @@ impl Store {
         if version == 0 && tables == 0 {
             let tx = conn.transaction()?;
             tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        } else if version == 1 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(UPGRADE_1_TO_2)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         } else if version != SCHEMA_VERSION {
@@ -287,29 +313,36 @@ impl Store {
     /// the unallocated credit. Either all of this is stored or none of it.
     pub fn pay(&mut self, contract_id: u64, amount: i64, day: i64, description: &str) -> Result<i64> {
         let tx = self.conn.transaction()?;
-        require_contract(&tx, contract_id)?;
-        let dues: Vec<DuePayment> = load_dues(&tx)?.into_iter().map(|s| s.due).collect();
-        let recorded = core::record_payment(&dues, contract_id, amount);
-
-        // The core changes nothing but paid amounts (R20), so writing those back by id is enough.
-        assert_eq!(recorded.dues.len(), dues.len());
-        for p in &recorded.dues {
-            let n = tx.execute(
-                "UPDATE due_payments SET paid_cents = ?1 WHERE id = ?2",
-                params![p.paid, p.id as i64],
-            )?;
-            assert_eq!(n, 1);
-        }
-        let balance: i64 = tx.query_row("SELECT balance_cents FROM account", [], |r| r.get(0))?;
-        let balance = balance.checked_add(amount).ok_or(Error::TooLarge)?;
-        tx.execute("UPDATE account SET balance_cents = ?1", [balance])?;
-        tx.execute(
-            "INSERT INTO actual_payments (contract_id, amount_cents, day, credit_cents, description)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![contract_id as i64, amount, day, recorded.credit, description],
-        )?;
+        let credit = pay_in(&tx, None, contract_id, amount, day, description)?;
         tx.commit()?;
-        Ok(recorded.credit)
+        Ok(credit)
+    }
+
+    /// Undoes an actual payment: takes its parts back off the due payments,
+    /// moves the balance back and removes the record. All or nothing.
+    pub fn undo_payment(&mut self, id: u64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        undo_in(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Corrects an actual payment: undoes it and records it again with the
+    /// new details under the same number. Returns the unallocated credit.
+    /// If either step is refused, nothing is changed.
+    pub fn replace_payment(
+        &mut self,
+        id: u64,
+        contract_id: u64,
+        amount: i64,
+        day: i64,
+        description: &str,
+    ) -> Result<i64> {
+        let tx = self.conn.transaction()?;
+        undo_in(&tx, id)?;
+        let credit = pay_in(&tx, Some(id), contract_id, amount, day, description)?;
+        tx.commit()?;
+        Ok(credit)
     }
 
     /// Writes a complete copy of the database to `path`, replacing any file there.
@@ -325,7 +358,7 @@ impl Store {
     /// The recorded actual payments, oldest first.
     pub fn payments(&self) -> Result<Vec<ActualPayment>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, contract_id, amount_cents, day, credit_cents, description
+            "SELECT id, contract_id, amount_cents, day, credit_cents, description, parts_known
              FROM actual_payments ORDER BY day, id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -336,10 +369,104 @@ impl Store {
                 day: r.get(3)?,
                 credit: r.get(4)?,
                 description: r.get(5)?,
+                can_undo: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn checked_dues(tx: &Transaction) -> Result<Vec<DuePayment>> {
+    Ok(load_dues(tx)?.into_iter().map(|s| s.due).collect())
+}
+
+fn move_balance(tx: &Transaction, by: i64) -> Result<()> {
+    let balance: i64 = tx.query_row("SELECT balance_cents FROM account", [], |r| r.get(0))?;
+    let balance = balance.checked_add(by).ok_or(Error::TooLarge)?;
+    tx.execute("UPDATE account SET balance_cents = ?1", [balance])?;
+    Ok(())
+}
+
+/// Writes back paid amounts. The core changes nothing else about a due
+/// payment when recording (R20) or undoing (R31) a payment.
+fn write_paid(tx: &Transaction, before: &[DuePayment], after: &[DuePayment]) -> Result<()> {
+    assert_eq!(after.len(), before.len());
+    for p in after {
+        let n = tx.execute(
+            "UPDATE due_payments SET paid_cents = ?1 WHERE id = ?2",
+            params![p.paid, p.id as i64],
+        )?;
+        assert_eq!(n, 1);
+    }
+    Ok(())
+}
+
+/// Records a payment inside a transaction, under the number `keep_id` if given.
+fn pay_in(
+    tx: &Transaction,
+    keep_id: Option<u64>,
+    contract_id: u64,
+    amount: i64,
+    day: i64,
+    description: &str,
+) -> Result<i64> {
+    require_contract(tx, contract_id)?;
+    let dues = checked_dues(tx)?;
+    let recorded = core::record_payment(&dues, contract_id, amount);
+    write_paid(tx, &dues, &recorded.dues)?;
+    move_balance(tx, amount)?;
+    tx.execute(
+        "INSERT INTO actual_payments (id, contract_id, amount_cents, day, credit_cents, description)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![keep_id.map(|i| i as i64), contract_id as i64, amount, day, recorded.credit, description],
+    )?;
+    let payment_id = tx.last_insert_rowid();
+    for part in &recorded.parts {
+        tx.execute(
+            "INSERT INTO payment_parts (payment_id, due_id, cents) VALUES (?1, ?2, ?3)",
+            params![payment_id, part.due_id as i64, part.cents],
+        )?;
+    }
+    Ok(recorded.credit)
+}
+
+/// Undoes a payment inside a transaction.
+fn undo_in(tx: &Transaction, id: u64) -> Result<()> {
+    let found: Option<(i64, bool)> = tx
+        .query_row(
+            "SELECT amount_cents, parts_known FROM actual_payments WHERE id = ?1",
+            [id as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((amount, parts_known)) = found else {
+        return Err(Error::Refused(format!("There is no payment {id}.")));
+    };
+    if !parts_known {
+        return Err(Error::Refused(format!(
+            "Payment {id} was recorded by an earlier version of this program, which did not              keep track of where it went, so it cannot be undone or changed."
+        )));
+    }
+    let parts: Vec<core::Part> = {
+        let mut stmt = tx.prepare(
+            "SELECT due_id, cents FROM payment_parts WHERE payment_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([id as i64], |r| {
+            Ok(core::Part { due_id: r.get::<_, i64>(0)? as u64, cents: r.get(1)? })
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let dues = checked_dues(tx)?;
+    let Some(after) = core::undo_payment(&dues, &parts) else {
+        return Err(Error::Refused(format!(
+            "Payment {id} cannot be undone: the due payments it was applied to have changed since."
+        )));
+    };
+    write_paid(tx, &dues, &after)?;
+    move_balance(tx, amount.checked_neg().ok_or(Error::TooLarge)?)?;
+    tx.execute("DELETE FROM payment_parts WHERE payment_id = ?1", [id as i64])?;
+    tx.execute("DELETE FROM actual_payments WHERE id = ?1", [id as i64])?;
+    Ok(())
 }
 
 fn require_contract(tx: &Transaction, contract_id: u64) -> Result<()> {
@@ -538,6 +665,108 @@ mod tests {
         let gift = s.add_contract("Gift").unwrap();
         s.pay(gift, 1_000, 5, "").unwrap();
         assert!(matches!(s.delete_contract(gift), Err(Error::Refused(_))));
+    }
+
+    #[test]
+    fn undoing_a_payment_restores_dues_and_balance() {
+        let mut s = sample();
+        let dues = s.dues().unwrap();
+        s.pay(1, -70_000, 12, "typo").unwrap();
+        s.pay(2, 100_000, 13, "advance").unwrap();
+
+        s.undo_payment(1).unwrap();
+        assert_eq!(s.balance().unwrap(), 200_000);
+        let paid: Vec<(u64, i64)> = s.dues().unwrap().iter().map(|p| (p.id, p.paid)).collect();
+        assert_eq!(paid, vec![(1, 0), (2, 100_000), (3, 0), (4, 0)]);
+        let left = s.payments().unwrap();
+        assert_eq!((left.len(), left[0].id), (1, 2));
+
+        assert!(matches!(s.undo_payment(1), Err(Error::Refused(_)))); // already gone
+        s.undo_payment(2).unwrap();
+        assert_eq!(s.dues().unwrap(), dues);
+        assert_eq!(s.balance().unwrap(), 100_000);
+        assert!(s.payments().unwrap().is_empty());
+
+        // With nothing paid any more, the due payments can be deleted.
+        s.delete_due(1).unwrap();
+    }
+
+    #[test]
+    fn undo_includes_credit_and_payments_without_parts() {
+        let mut s = sample();
+        assert_eq!(s.pay(1, -170_000, 12, "").unwrap(), -20_000);
+        assert_eq!(s.pay(1, 500, 12, "wrong direction").unwrap(), 500); // all credit
+        s.undo_payment(2).unwrap();
+        s.undo_payment(1).unwrap();
+        assert_eq!(s.balance().unwrap(), 100_000);
+        assert!(s.dues().unwrap().iter().all(|p| p.paid == 0));
+    }
+
+    #[test]
+    fn correcting_a_payment_keeps_its_number_and_is_all_or_nothing() {
+        let mut s = sample();
+        s.pay(1, -70_000, 12, "typo").unwrap();
+        assert_eq!(s.replace_payment(1, 1, -50_000, 11, "fixed").unwrap(), 0);
+        assert_eq!(s.balance().unwrap(), 50_000);
+        let paid: Vec<i64> = s.dues().unwrap().iter().map(|p| p.paid).collect();
+        assert_eq!(paid, vec![-50_000, 0, 0, 0]);
+        let h = s.payments().unwrap();
+        assert_eq!((h.len(), h[0].id, h[0].amount, h[0].day), (1, 1, -50_000, 11));
+        assert_eq!(h[0].description, "fixed");
+
+        // Moving it to a contract that does not exist is refused, and the undo is rolled back.
+        assert!(matches!(s.replace_payment(1, 9, -50_000, 11, ""), Err(Error::UnknownContract(9))));
+        assert_eq!(s.balance().unwrap(), 50_000);
+        assert_eq!(s.dues().unwrap()[0].paid, -50_000);
+        assert_eq!(s.payments().unwrap().len(), 1);
+
+        // It can move to another contract.
+        s.replace_payment(1, 2, 50_000, 11, "").unwrap();
+        let paid: Vec<i64> = s.dues().unwrap().iter().map(|p| p.paid).collect();
+        assert_eq!(paid, vec![0, 50_000, 0, 0]);
+        assert_eq!(s.balance().unwrap(), 150_000);
+    }
+
+    #[test]
+    fn undo_is_refused_when_the_due_payment_changed_underneath() {
+        let mut s = sample();
+        s.pay(1, -30_000, 12, "first").unwrap(); // -300.00 on due payment 1
+        s.pay(1, -20_000, 13, "second").unwrap(); // -200.00 on due payment 1
+        // Tamper: someone lowers the paid amount by hand; the data is still consistent.
+        s.conn.execute("UPDATE due_payments SET paid_cents = -10000 WHERE id = 1", []).unwrap();
+        assert!(matches!(s.undo_payment(1), Err(Error::Refused(_))));
+        assert_eq!(s.balance().unwrap(), 50_000);
+        assert_eq!(s.payments().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn older_databases_are_upgraded_and_their_payments_cannot_be_undone() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE account (id INTEGER PRIMARY KEY CHECK (id = 1), balance_cents INTEGER NOT NULL);
+             INSERT INTO account VALUES (1, 30000);
+             CREATE TABLE contracts (id INTEGER PRIMARY KEY CHECK (id > 0), description TEXT NOT NULL);
+             INSERT INTO contracts VALUES (1, 'Rent');
+             CREATE TABLE due_payments (id INTEGER PRIMARY KEY CHECK (id > 0),
+                 contract_id INTEGER NOT NULL REFERENCES contracts(id), amount_cents INTEGER NOT NULL,
+                 due_day INTEGER NOT NULL, paid_cents INTEGER NOT NULL, description TEXT NOT NULL DEFAULT '');
+             INSERT INTO due_payments VALUES (1, 1, -50000, 10, -20000, '');
+             CREATE TABLE actual_payments (id INTEGER PRIMARY KEY CHECK (id > 0),
+                 contract_id INTEGER NOT NULL REFERENCES contracts(id), amount_cents INTEGER NOT NULL,
+                 day INTEGER NOT NULL, credit_cents INTEGER NOT NULL, description TEXT NOT NULL DEFAULT '');
+             INSERT INTO actual_payments VALUES (1, 1, -20000, 5, 0, 'old');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        let mut s = Store::prepare(conn).unwrap();
+        assert_eq!(s.payments().unwrap().len(), 1);
+        assert!(matches!(s.undo_payment(1), Err(Error::Refused(_))));
+        assert_eq!(s.balance().unwrap(), 30_000);
+
+        // New payments in the upgraded database can be undone.
+        s.pay(1, -10_000, 6, "").unwrap();
+        s.undo_payment(2).unwrap();
+        assert_eq!(s.dues().unwrap()[0].paid, -20_000);
     }
 
     #[test]

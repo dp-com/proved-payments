@@ -35,6 +35,14 @@ extern "C" {
     fn pp_dues_remove(l: LeanObj, id: u64) -> LeanObj;
     fn pp_dues_edit_ok(l: LeanObj, id: u64, amount: i64, due_day: i64) -> u8;
     fn pp_dues_edit(l: LeanObj, id: u64, amount: i64, due_day: i64) -> LeanObj;
+    fn pp_payment_parts(l: LeanObj, contract_id: u64, x: i64) -> LeanObj;
+    fn pp_parts_empty(unit: LeanObj) -> LeanObj;
+    fn pp_parts_push(l: LeanObj, due_id: u64, cents: i64) -> LeanObj;
+    fn pp_parts_len(l: LeanObj) -> u64;
+    fn pp_parts_due(l: LeanObj, i: u64) -> u64;
+    fn pp_parts_cents(l: LeanObj, i: u64) -> i64;
+    fn pp_undo_ok(parts: LeanObj, l: LeanObj) -> u8;
+    fn pp_undo(parts: LeanObj, l: LeanObj) -> LeanObj;
 
     fn pp_date_valid(y: i64, m: i64, d: i64) -> u8;
     fn pp_date_to_day(y: i64, m: i64, d: i64) -> i64;
@@ -149,6 +157,47 @@ impl Drop for LeanDues {
     }
 }
 
+/// The part of an actual payment that was applied to one due payment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub due_id: u64,
+    pub cents: i64,
+}
+
+/// An owned Lean list of parts, released when dropped.
+struct LeanParts(LeanObj);
+
+impl LeanParts {
+    fn new(parts: &[Part]) -> Self {
+        init();
+        let mut l = unsafe { pp_parts_empty(1 as LeanObj) };
+        for p in parts.iter().rev() {
+            l = unsafe { pp_parts_push(l, p.due_id, p.cents) };
+        }
+        LeanParts(l)
+    }
+
+    fn lend(&self) -> LeanObj {
+        unsafe { pp_shim_inc(self.0) };
+        self.0
+    }
+
+    fn to_vec(&self) -> Vec<Part> {
+        let n = unsafe { pp_parts_len(self.lend()) };
+        (0..n)
+            .map(|i| unsafe {
+                Part { due_id: pp_parts_due(self.lend(), i), cents: pp_parts_cents(self.lend(), i) }
+            })
+            .collect()
+    }
+}
+
+impl Drop for LeanParts {
+    fn drop(&mut self) {
+        unsafe { pp_shim_dec(self.0) };
+    }
+}
+
 /// Expected balance at the end of `day`: today's balance plus every unpaid
 /// part due on or before `day`.
 pub fn forecast(balance: i64, dues: &[DuePayment], day: i64) -> i64 {
@@ -169,6 +218,8 @@ pub struct Recorded {
     pub dues: Vec<DuePayment>,
     /// The part of the payment that could not be applied to any due payment.
     pub credit: i64,
+    /// How much went to which due payment.
+    pub parts: Vec<Part>,
 }
 
 /// Record a payment of `amount` under `contract_id`. It is applied to that
@@ -177,7 +228,20 @@ pub fn record_payment(dues: &[DuePayment], contract_id: u64, amount: i64) -> Rec
     let l = LeanDues::new(dues);
     let after = LeanDues(unsafe { pp_record_payment_dues(l.lend(), contract_id, amount) });
     let credit = unsafe { pp_record_payment_credit(l.lend(), contract_id, amount) };
-    Recorded { dues: after.to_vec(), credit }
+    let parts = LeanParts(unsafe { pp_payment_parts(l.lend(), contract_id, amount) });
+    Recorded { dues: after.to_vec(), credit, parts: parts.to_vec() }
+}
+
+/// The due payments after taking the parts of a payment back off them, in
+/// the order given. `None` if a due payment no longer exists or the result
+/// would be inconsistent.
+pub fn undo_payment(dues: &[DuePayment], parts: &[Part]) -> Option<Vec<DuePayment>> {
+    let l = LeanDues::new(dues);
+    let p = LeanParts::new(parts);
+    if unsafe { pp_undo_ok(p.lend(), l.lend()) } != 1 {
+        return None;
+    }
+    Some(LeanDues(unsafe { pp_undo(p.lend(), l.lend()) }).to_vec())
 }
 
 /// Whether the due payments are consistent: no two share an id, and none is
@@ -278,7 +342,7 @@ mod tests {
     fn empty_list() {
         assert_eq!(forecast(123, &[], 5), 123);
         assert_eq!(outstanding(&[], 5), 0);
-        assert_eq!(record_payment(&[], 1, 500), Recorded { dues: vec![], credit: 500 });
+        assert_eq!(record_payment(&[], 1, 500), Recorded { dues: vec![], credit: 500, parts: vec![] });
     }
 
     #[test]
@@ -344,6 +408,23 @@ mod tests {
         assert_eq!((&after[0], &after[2], &after[3]), (&d[0], &d[2], &d[3]));
         // The forecast moves by the change in the unpaid part.
         assert_eq!(forecast(0, &after, 1_000), forecast(0, &d, 1_000) + 30_000);
+    }
+
+    #[test]
+    fn parts_say_where_a_payment_went_and_undo_takes_them_back() {
+        let d = sample(); // contract 1: #1 fully paid, #2 has 300.00 unpaid, #4 has 500.00 unpaid
+        let r = record_payment(&d, 1, -100_000);
+        assert_eq!(r.credit, -20_000);
+        assert_eq!(r.parts, vec![Part { due_id: 2, cents: -30_000 }, Part { due_id: 4, cents: -50_000 }]);
+
+        let mut restored = undo_payment(&r.dues, &r.parts).unwrap();
+        restored.sort_by_key(|p| p.id);
+        assert_eq!(restored, d);
+
+        // Not allowed: more than is paid, or a due payment that is gone.
+        assert_eq!(undo_payment(&d, &r.parts), None);
+        assert_eq!(undo_payment(&r.dues, &[Part { due_id: 9, cents: 0 }]), None);
+        assert_eq!(undo_payment(&d, &[]), Some(d.clone()));
     }
 
     #[test]

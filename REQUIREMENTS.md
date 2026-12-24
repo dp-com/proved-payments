@@ -19,8 +19,9 @@ checks that the code satisfies every theorem.
 | 2026-12-23 | R13 to R17 (calendar dates) are accepted as written. |
 | 2026-12-23 | R18 to R22 (stored data) are accepted as written. |
 | 2026-12-24 | R23 to R26 (changing and removing due payments) are accepted as written. |
+| 2026-12-24 | R27 to R31 (undoing an actual payment) are accepted as written. |
 
-R1 to R26 are signed off.
+R1 to R31 are signed off.
 
 ## Terms
 
@@ -118,6 +119,23 @@ number, its contract and what has been paid on it cannot.
 
 Theorems are in `ProvedPayments/Change.lean`.
 
+## Undoing an actual payment
+
+When a payment is recorded, its **parts** are stored with it: how much of it
+went to which due payment. Undoing the payment takes each part back off its
+due payment. Correcting a payment means undoing it and recording it again
+with the new details.
+
+| ID | Requirement | Example | Theorem |
+|---|---|---|---|
+| R27 | The parts account for the whole payment: the parts plus the unallocated credit equal the payment. | Paying −1700.00 against two rents of −500.00: parts −500.00 and −500.00, credit −700.00. | `paymentParts_total` |
+| R28 | The parts say exactly what recording did: adding each part to its due payment gives the due payments after recording. | The stored parts of a payment of −700.00 are −500.00 on the January rent and −200.00 on the February rent, which is what was added to them. | `paymentParts_describe` |
+| R29 | Undoing a payment straight after recording it is always allowed and gives back the due payments exactly as they were. | Record −7000.00 by mistake, undo it: every paid amount is what it was before. | `undoPayment_after_record` |
+| R30 | A payment can be undone exactly when every due payment it was applied to still exists and taking the parts back leaves the data consistent. | If a paid amount was lowered by hand in the file, so that less is paid than the payment put there, undoing is refused and nothing changes. | `undoPayment_allowed_iff` |
+| R31 | Undoing a payment keeps the data consistent, changes nothing about any due payment except the amount paid, lowers the total paid by exactly the parts, and raises the total still unpaid by the same. | Undoing a payment whose parts total −700.00 leaves 700.00 more rent unpaid. | `undoPayment_spec` |
+
+Theorems are in `ProvedPayments/Undo.lean`.
+
 ## Not covered by proofs
 
 - The Rust shell and the window: that the window shows the numbers the core
@@ -132,7 +150,17 @@ Theorems are in `ProvedPayments/Change.lean`.
   payment for a contract that does not exist. The shell refuses to delete a
   contract that still has due payments or recorded payments; renaming a
   contract or changing a note changes no number.
-- Actual payments cannot be changed or removed once recorded.
+- That an older payment can still be undone after later changes. R29 covers
+  undoing straight away; for later, R30 says when it is allowed and the core
+  checks it each time. In normal use the check is expected to pass, but that
+  is not proved.
+- That the shell stores the parts the core reported and moves the balance
+  back by the payment amount when undoing. Covered by tests.
+- After undoing an older payment, a later due payment of a contract may hold
+  money while an earlier one is unpaid. R10 is about how one payment is
+  applied, not about the stored data at all times.
+- Payments recorded before parts were stored (database format 1) cannot be
+  undone.
 - Reading an amount from text such as `-500.00`.
 - The boundary in `ProvedPayments/Ffi.lean` and `shell/shim.c`: results are
   returned as 64-bit integers, which wrap around above roughly 9.2 × 10¹⁸

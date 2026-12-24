@@ -21,6 +21,9 @@ Without a command, the window opens.
   due delete ID                        delete a due payment nothing was paid on
   dues                                 list due payments
   pay CONTRACT AMOUNT DATE [NOTE]      record an actual payment
+  pay undo ID                          undo an actual payment
+  pay edit ID CONTRACT AMOUNT DATE [NOTE]
+                                       correct an actual payment
   payments                             list actual payments
   forecast DATE...                     expected balance at the end of each date
 
@@ -33,7 +36,7 @@ fn contract(s: &str) -> Result<u64, String> {
 }
 
 fn number(s: &str) -> Result<u64, String> {
-    s.parse().map_err(|_| format!("`{s}` is not a due payment number"))
+    s.parse().map_err(|_| format!("`{s}` is not a number from the list"))
 }
 
 pub fn run(db: &Path, args: &[&str]) -> Result<(), String> {
@@ -88,6 +91,19 @@ pub fn run(db: &Path, args: &[&str]) -> Result<(), String> {
                     d.id, d.contract_id, Date::from_day(d.due_day).to_string(),
                     money(d.amount), money(d.paid), money(d.amount - d.paid), p.description
                 );
+            }
+        }
+        ["pay", "undo", id] => {
+            s.undo_payment(number(id)?).map_err(e)?;
+            println!("Undid payment {id}. Balance today: {}", money(s.balance().map_err(e)?));
+        }
+        ["pay", "edit", id, c, a, d, note @ ..] if note.len() <= 1 => {
+            let note = note.first().copied().unwrap_or("");
+            let credit =
+                s.replace_payment(number(id)?, contract(c)?, amount(a)?, day(d)?, note).map_err(e)?;
+            println!("Corrected payment {id}. Balance today: {}", money(s.balance().map_err(e)?));
+            if credit != 0 {
+                println!("Not applied to any due payment (unallocated credit): {}", money(credit));
             }
         }
         ["pay", c, a, d, note @ ..] if note.len() <= 1 => {

@@ -80,6 +80,7 @@ enum Click {
 enum Pending {
     Due(u64),
     Contract(u64),
+    Payment(u64),
 }
 
 /// One line of the forecast table.
@@ -113,6 +114,8 @@ pub struct App {
     forecast_date: String,
     /// The due payment being edited in the form, if any.
     editing_due: Option<u64>,
+    /// The actual payment being corrected in the form, if any.
+    editing_payment: Option<u64>,
     /// The contract being renamed in the form, if any.
     renaming: Option<u64>,
     confirm: Option<Pending>,
@@ -140,6 +143,7 @@ impl App {
             pay_form: EntryForm::new(today),
             forecast_date: Date::from_day(today).to_string(),
             editing_due: None,
+            editing_payment: None,
             renaming: None,
             confirm: None,
             #[cfg(debug_assertions)]
@@ -297,24 +301,64 @@ impl App {
         self.finish(outcome);
     }
 
+    /// Puts an actual payment into the form for correcting.
+    fn start_edit_payment(&mut self, id: u64) {
+        let Some(p) = self.payments.iter().find(|p| p.id == id) else { return };
+        self.pay_form = EntryForm {
+            contract: Some(p.contract_id),
+            money_out: p.amount <= 0,
+            amount: money(p.amount).trim_start_matches('-').to_string(),
+            date: Date::from_day(p.day).to_string(),
+            note: p.description.clone(),
+        };
+        self.editing_payment = Some(id);
+        self.confirm = None;
+    }
+
+    fn cancel_edit_payment(&mut self) {
+        self.editing_payment = None;
+        self.pay_form = EntryForm::new(self.today);
+    }
+
+    fn undo_payment(&mut self, id: u64) {
+        self.confirm = None;
+        if self.editing_payment == Some(id) {
+            self.cancel_edit_payment();
+        }
+        let outcome = self
+            .store
+            .undo_payment(id)
+            .map(|_| format!("Undid payment {id}. The balance and the due payments are as before it."))
+            .map_err(|e| e.to_string());
+        self.finish(outcome);
+    }
+
+    /// Records a payment, or corrects the one being edited.
     fn record_payment(&mut self) {
+        let editing = self.editing_payment;
         let outcome = self.pay_form.read().and_then(|(contract, cents, day)| {
-            let credit = self
-                .store
-                .pay(contract, cents, day, self.pay_form.note.trim())
-                .map_err(|e| e.to_string())?;
+            let note = self.pay_form.note.trim();
+            let credit = match editing {
+                Some(id) => self.store.replace_payment(id, contract, cents, day, note),
+                None => self.store.pay(contract, cents, day, note),
+            }
+            .map_err(|e| e.to_string())?;
             self.pay_form.amount.clear();
             self.pay_form.note.clear();
+            let verb = if editing.is_some() { "Corrected payment to" } else { "Recorded payment of" };
             Ok(if credit == 0 {
-                format!("Recorded payment of {}.", money(cents))
+                format!("{verb} {}.", money(cents))
             } else {
                 format!(
-                    "Recorded payment of {}. {} could not be applied to any due payment (unallocated credit).",
+                    "{verb} {}. {} could not be applied to any due payment (unallocated credit).",
                     money(cents),
                     money(credit)
                 )
             })
         });
+        if outcome.is_ok() && editing.is_some() {
+            self.cancel_edit_payment();
+        }
         self.finish(outcome);
     }
 
@@ -474,7 +518,7 @@ impl App {
                         row.col(|ui| { ui.label(c.id.to_string()); });
                         row.col(|ui| { ui.label(&c.description); });
                         row.col(|ui| {
-                            row_buttons(ui, c.id, "Rename", self.confirm == Some(Pending::Contract(c.id)), &mut click);
+                            row_buttons(ui, c.id, "Rename", "Delete", self.confirm == Some(Pending::Contract(c.id)), &mut click);
                         });
                     });
                 }
@@ -497,7 +541,7 @@ impl App {
             ui.label(RichText::new(format!("Changing due payment {id}. Its contract stays the same.")).color(ACCENT));
             ui.add_space(4.0);
         }
-        match entry_form(ui, "due", &mut self.due_form, &self.contracts, "Due date", button, editing) {
+        match entry_form(ui, "due", &mut self.due_form, &self.contracts, "Due date", button, editing, editing) {
             Some(Click::Submit) => self.save_due(),
             Some(Click::Cancel) => self.cancel_edit_due(),
             _ => {}
@@ -545,7 +589,7 @@ impl App {
                         });
                         row.col(|ui| { ui.label(&s.description); });
                         row.col(|ui| {
-                            row_buttons(ui, p.id, "Edit", self.confirm == Some(Pending::Due(p.id)), &mut click);
+                            row_buttons(ui, p.id, "Edit", "Delete", self.confirm == Some(Pending::Due(p.id)), &mut click);
                         });
                     });
                 }
@@ -561,10 +605,22 @@ impl App {
 
     fn draw_payments(&mut self, ui: &mut egui::Ui) {
         title(ui, "Actual payments");
-        if let Some(Click::Submit) =
-            entry_form(ui, "pay", &mut self.pay_form, &self.contracts, "Date paid", "Record payment", false)
-        {
-            self.record_payment();
+        let mut click = None;
+        let editing = self.editing_payment.is_some();
+        let button = if editing { "Save correction" } else { "Record payment" };
+        if let Some(id) = self.editing_payment {
+            ui.label(
+                RichText::new(format!(
+                    "Correcting payment {id}: it is undone and recorded again with these details."
+                ))
+                .color(ACCENT),
+            );
+            ui.add_space(4.0);
+        }
+        match entry_form(ui, "pay", &mut self.pay_form, &self.contracts, "Date paid", button, editing, false) {
+            Some(Click::Submit) => self.record_payment(),
+            Some(Click::Cancel) => self.cancel_edit_payment(),
+            _ => {}
         }
         ui.label(
             RichText::new(
@@ -583,6 +639,7 @@ impl App {
             .column(Column::initial(90.0))
             .columns(Column::initial(90.0), 2)
             .column(Column::remainder().clip(true))
+            .column(Column::exact(130.0))
             .header(22.0, |mut header| {
                 header.col(|ui| { ui.strong("No."); });
                 header.col(|ui| { ui.strong("Contract"); });
@@ -590,6 +647,7 @@ impl App {
                 header.col(|ui| { right(ui, |ui| { ui.strong("Amount"); }); });
                 header.col(|ui| { right(ui, |ui| { ui.strong("Not applied"); }); });
                 header.col(|ui| { ui.strong("Note"); });
+                header.col(|_| {});
             })
             .body(|mut body| {
                 for p in self.payments.iter().rev() {
@@ -604,9 +662,21 @@ impl App {
                             }
                         });
                         row.col(|ui| { ui.label(&p.description); });
+                        row.col(|ui| {
+                            if p.can_undo {
+                                row_buttons(ui, p.id, "Edit", "Undo", self.confirm == Some(Pending::Payment(p.id)), &mut click);
+                            }
+                        });
                     });
                 }
             });
+        match click {
+            Some(Click::Edit(id)) => self.start_edit_payment(id),
+            Some(Click::AskDelete(id)) => self.confirm = Some(Pending::Payment(id)),
+            Some(Click::Delete(id)) => self.undo_payment(id),
+            Some(Click::Cancel) => self.confirm = None,
+            _ => {}
+        }
     }
 
     fn draw_forecast(&mut self, ui: &mut egui::Ui) {
@@ -683,9 +753,16 @@ fn stat_card(ui: &mut egui::Ui, title: &str, value: &str, color: Color32) {
 
 /// The buttons at the end of a table row: edit and delete, or the question
 /// that follows a click on delete.
-fn row_buttons(ui: &mut egui::Ui, id: u64, edit: &str, asking: bool, click: &mut Option<Click>) {
+fn row_buttons(
+    ui: &mut egui::Ui,
+    id: u64,
+    edit: &str,
+    delete: &str,
+    asking: bool,
+    click: &mut Option<Click>,
+) {
     if asking {
-        ui.label(RichText::new("Delete?").color(BAD));
+        ui.label(RichText::new(format!("{delete}?")).color(BAD));
         if ui.small_button("Yes").clicked() {
             *click = Some(Click::Delete(id));
         }
@@ -696,14 +773,14 @@ fn row_buttons(ui: &mut egui::Ui, id: u64, edit: &str, asking: bool, click: &mut
         if ui.small_button(edit).clicked() {
             *click = Some(Click::Edit(id));
         }
-        if ui.small_button("Delete").clicked() {
+        if ui.small_button(delete).clicked() {
             *click = Some(Click::AskDelete(id));
         }
     }
 }
 
 /// Draws the fields of an entry form and reports a click on its buttons.
-/// While `editing`, the contract cannot be changed and a cancel button shows.
+/// While `editing`, a cancel button shows. `lock_contract` greys out the contract.
 fn entry_form(
     ui: &mut egui::Ui,
     id: &str,
@@ -712,6 +789,7 @@ fn entry_form(
     date_label: &str,
     button: &str,
     editing: bool,
+    lock_contract: bool,
 ) -> Option<Click> {
     let mut clicked = None;
     egui::Frame::none()
@@ -729,7 +807,7 @@ fn entry_form(
                     .and_then(|id| contracts.iter().find(|c| c.id == id))
                     .map(|c| c.description.as_str())
                     .unwrap_or("Choose contract");
-                ui.add_enabled_ui(!editing, |ui| {
+                ui.add_enabled_ui(!lock_contract, |ui| {
                     egui::ComboBox::from_id_source(id).selected_text(chosen).show_ui(ui, |ui| {
                         for c in contracts {
                             ui.selectable_value(&mut form.contract, Some(c.id), &c.description);
@@ -867,6 +945,14 @@ mod tests {
                 app.confirm = Some(Pending::Contract(1));
                 app.start_rename(2);
             }
+            if tab == Tab::Forecast {
+                app.confirm = Some(Pending::Payment(1));
+                app.start_edit_payment(1);
+                app.tab = Tab::Payments;
+                let ctx = egui::Context::default();
+                let _ = ctx.run(egui::RawInput::default(), |ctx| app.ui(ctx));
+                app.tab = tab;
+            }
             if tab == Tab::Payments {
                 app.start_edit_due(2);
                 app.tab = Tab::Dues;
@@ -964,6 +1050,38 @@ mod tests {
         app.delete_due(4);
         assert!(!failed(&app));
         assert_eq!(app.dues.len(), 3);
+    }
+
+    #[test]
+    fn payments_can_be_corrected_and_undone_from_the_window() {
+        let mut app = app();
+        app.pay_form = EntryForm { contract: Some(1), amount: "700".into(), note: "typo".into(), ..EntryForm::new(TODAY) };
+        app.record_payment();
+        assert_eq!(app.balance, 30_000);
+
+        app.start_edit_payment(1);
+        assert_eq!((app.pay_form.amount.as_str(), app.pay_form.note.as_str()), ("700.00", "typo"));
+        app.pay_form.amount = "70".into();
+        app.pay_form.note = "fixed".into();
+        app.record_payment();
+        assert!(!failed(&app));
+        assert_eq!(app.editing_payment, None);
+        assert_eq!(app.balance, 93_000);
+        assert_eq!((app.payments.len(), app.payments[0].id, app.payments[0].amount), (1, 1, -7_000));
+        assert_eq!(app.dues[0].due.paid, -7_000);
+
+        // A bad correction is refused and leaves the payment as it was.
+        app.start_edit_payment(1);
+        app.pay_form.date = "1970-02-30".into();
+        app.record_payment();
+        assert!(failed(&app));
+        assert_eq!(app.editing_payment, Some(1));
+        assert_eq!(app.payments[0].amount, -7_000);
+
+        app.undo_payment(1);
+        assert!(!failed(&app));
+        assert_eq!(app.editing_payment, None);
+        assert_eq!((app.balance, app.payments.len(), app.dues[0].due.paid), (100_000, 0, 0));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import ProvedPayments.Payment
 import ProvedPayments.Date
-import ProvedPayments.Change
+import ProvedPayments.Undo
 
 /-!
 # Boundary to the shell
@@ -108,6 +108,40 @@ def duesEditOk (l : List DuePayment) (id : UInt64) (amount dueDay : Int64) : UIn
 def duesEdit (l : List DuePayment) (id : UInt64) (amount dueDay : Int64) :
     List DuePayment :=
   (editDue id.toNat amount.toInt dueDay.toInt l).getD l
+
+/-! Parts of a payment, and undoing a payment. -/
+
+/-- How much of a payment goes to which due payment. -/
+@[export pp_payment_parts]
+def paymentPartsFfi (l : List DuePayment) (contractId : UInt64) (x : Int64) : List Part :=
+  paymentParts contractId.toNat x.toInt l
+
+@[export pp_parts_empty]
+def partsEmpty (_ : Unit) : List Part := []
+
+@[export pp_parts_push]
+def partsPush (l : List Part) (dueId : UInt64) (cents : Int64) : List Part :=
+  { dueId := dueId.toNat, cents := cents.toInt } :: l
+
+@[export pp_parts_len]
+def partsLen (l : List Part) : UInt64 := l.length.toUInt64
+
+@[export pp_parts_due]
+def partsDue (l : List Part) (i : UInt64) : UInt64 :=
+  (l[i.toNat]?.map (·.dueId.toUInt64)).getD 0
+
+@[export pp_parts_cents]
+def partsCents (l : List Part) (i : UInt64) : Int64 :=
+  (l[i.toNat]?.map (·.cents.toInt64)).getD 0
+
+@[export pp_undo_ok]
+def undoOk (parts : List Part) (l : List DuePayment) : UInt8 :=
+  if (undoPayment parts l).isSome then 1 else 0
+
+/-- The due payments after undoing; the list as it was if undoing is refused. -/
+@[export pp_undo]
+def undoFfi (parts : List Part) (l : List DuePayment) : List DuePayment :=
+  (undoPayment parts l).getD l
 
 /-! Calendar dates. -/
 

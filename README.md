@@ -15,6 +15,7 @@ reference for features.
 - `ProvedPayments/Store.lean`: what must hold of stored data, the check for
   it, and adding a due payment.
 - `ProvedPayments/Change.lean`: changing and removing due payments.
+- `ProvedPayments/Undo.lean`: the parts of a payment and undoing a payment.
 - `ProvedPayments/Ffi.lean`: the functions the shell calls. No logic.
 - `REQUIREMENTS.md`: the requirements in plain language, each linked to its
   theorem, and what is not covered by proofs.
@@ -63,6 +64,8 @@ The same actions are available as commands:
     pp due edit 2 2600.00 2027-01-28
     pp due delete 2
     pp contract rename 1 "Flat rent"
+    pp pay edit 1 1 -500.00 2027-01-08 "corrected"
+    pp pay undo 1
 
 Data is kept in `proved_payments.db` in the current directory, or in the file
 given with `--db FILE`. Amounts are stored as whole cents and dates as day
