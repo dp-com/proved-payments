@@ -1,6 +1,6 @@
 import ProvedPayments.Payment
 import ProvedPayments.Date
-import ProvedPayments.Store
+import ProvedPayments.Change
 
 /-!
 # Boundary to the shell
@@ -88,6 +88,26 @@ def duesCheck (l : List DuePayment) : UInt8 := if checkDues l then 1 else 0
 def duesAdd (l : List DuePayment) (contractId : UInt64) (amount dueDay : Int64) :
     List DuePayment :=
   addDue contractId.toNat amount.toInt dueDay.toInt l
+
+/-! Changing and removing due payments. When the change is refused the list
+is returned as it was, and the matching `_ok` function returns 0. -/
+
+@[export pp_dues_remove_ok]
+def duesRemoveOk (l : List DuePayment) (id : UInt64) : UInt8 :=
+  if (removeDue id.toNat l).isSome then 1 else 0
+
+@[export pp_dues_remove]
+def duesRemove (l : List DuePayment) (id : UInt64) : List DuePayment :=
+  (removeDue id.toNat l).getD l
+
+@[export pp_dues_edit_ok]
+def duesEditOk (l : List DuePayment) (id : UInt64) (amount dueDay : Int64) : UInt8 :=
+  if (editDue id.toNat amount.toInt dueDay.toInt l).isSome then 1 else 0
+
+@[export pp_dues_edit]
+def duesEdit (l : List DuePayment) (id : UInt64) (amount dueDay : Int64) :
+    List DuePayment :=
+  (editDue id.toNat amount.toInt dueDay.toInt l).getD l
 
 /-! Calendar dates. -/
 

@@ -31,6 +31,10 @@ extern "C" {
     fn pp_dues_paid(l: LeanObj, i: u64) -> i64;
     fn pp_dues_check(l: LeanObj) -> u8;
     fn pp_dues_add(l: LeanObj, contract_id: u64, amount: i64, due_day: i64) -> LeanObj;
+    fn pp_dues_remove_ok(l: LeanObj, id: u64) -> u8;
+    fn pp_dues_remove(l: LeanObj, id: u64) -> LeanObj;
+    fn pp_dues_edit_ok(l: LeanObj, id: u64, amount: i64, due_day: i64) -> u8;
+    fn pp_dues_edit(l: LeanObj, id: u64, amount: i64, due_day: i64) -> LeanObj;
 
     fn pp_date_valid(y: i64, m: i64, d: i64) -> u8;
     fn pp_date_to_day(y: i64, m: i64, d: i64) -> i64;
@@ -190,6 +194,27 @@ pub fn add_due(dues: &[DuePayment], contract_id: u64, amount: i64, due_day: i64)
     after.to_vec().swap_remove(0)
 }
 
+/// The due payments without the one numbered `id`. `None` if there is no
+/// such due payment or something has been paid on it.
+pub fn remove_due(dues: &[DuePayment], id: u64) -> Option<Vec<DuePayment>> {
+    let l = LeanDues::new(dues);
+    if unsafe { pp_dues_remove_ok(l.lend(), id) } != 1 {
+        return None;
+    }
+    Some(LeanDues(unsafe { pp_dues_remove(l.lend(), id) }).to_vec())
+}
+
+/// The due payments with a new amount and due day for the one numbered `id`.
+/// `None` if there is no such due payment or what has been paid on it does
+/// not fit within the new amount.
+pub fn edit_due(dues: &[DuePayment], id: u64, amount: i64, due_day: i64) -> Option<Vec<DuePayment>> {
+    let l = LeanDues::new(dues);
+    if unsafe { pp_dues_edit_ok(l.lend(), id, amount, due_day) } != 1 {
+        return None;
+    }
+    Some(LeanDues(unsafe { pp_dues_edit(l.lend(), id, amount, due_day) }).to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +322,28 @@ mod tests {
         let p = add_due(&d, 2, 250_000, 58);
         assert_eq!(p, due(5, 2, 250_000, 58, 0));
         assert_eq!(add_due(&[], 7, -100, 3), due(1, 7, -100, 3, 0));
+    }
+
+    #[test]
+    fn only_unpaid_due_payments_can_be_removed() {
+        let d = sample();
+        assert_eq!(remove_due(&d, 1), None); // fully paid
+        assert_eq!(remove_due(&d, 2), None); // partly paid
+        assert_eq!(remove_due(&d, 9), None); // does not exist
+        assert_eq!(remove_due(&d, 3), Some(vec![d[0].clone(), d[1].clone(), d[3].clone()]));
+    }
+
+    #[test]
+    fn edits_must_keep_what_was_paid_within_the_amount() {
+        let d = sample(); // #2: -500.00 due, -200.00 paid
+        assert_eq!(edit_due(&d, 2, -19_999, 40), None); // less than already paid
+        assert_eq!(edit_due(&d, 2, 50_000, 40), None); // direction reversed
+        assert_eq!(edit_due(&d, 9, -100, 40), None);
+        let after = edit_due(&d, 2, -20_000, 45).unwrap();
+        assert_eq!(after[1], due(2, 1, -20_000, 45, -20_000));
+        assert_eq!((&after[0], &after[2], &after[3]), (&d[0], &d[2], &d[3]));
+        // The forecast moves by the change in the unpaid part.
+        assert_eq!(forecast(0, &after, 1_000), forecast(0, &d, 1_000) + 30_000);
     }
 
     #[test]

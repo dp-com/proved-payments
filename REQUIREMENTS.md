@@ -18,8 +18,9 @@ checks that the code satisfies every theorem.
 | 2026-12-22 | R9 assumes no due payment is overpaid to begin with. Checking imported data against this is left for when import is built. |
 | 2026-12-23 | R13 to R17 (calendar dates) are accepted as written. |
 | 2026-12-23 | R18 to R22 (stored data) are accepted as written. |
+| 2026-12-24 | R23 to R26 (changing and removing due payments) are accepted as written. |
 
-R1 to R22 are signed off.
+R1 to R26 are signed off.
 
 ## Terms
 
@@ -102,6 +103,21 @@ holds for whatever is in the database.
 
 Theorems are in `ProvedPayments/Store.lean`.
 
+## Changing and removing due payments
+
+A due payment can be removed only while nothing has been paid on it, so that
+no recorded money disappears. Its amount and due day can be changed; its
+number, its contract and what has been paid on it cannot.
+
+| ID | Requirement | Example | Theorem |
+|---|---|---|---|
+| R23 | A due payment can be removed exactly when it exists and nothing has been paid on it. | Rent with −200.00 paid cannot be removed. Rent with 0.00 paid can. | `removeDue_allowed_iff` |
+| R24 | Removing a due payment keeps the data consistent, leaves every other due payment exactly as it was, leaves the total paid unchanged, and changes the forecast by exactly the removed amount from its due day onwards. | Removing unpaid rent of −500.00 due on 2027-03-10 raises every forecast from that day on by 500.00. | `removeDue_spec` |
+| R25 | A due payment's amount and due day can be changed exactly when it exists and what has been paid on it fits within the new amount, in the same direction. | Rent of −500.00 with −200.00 paid can become −450.00 or −200.00, but not −150.00 and not +500.00. | `editDue_allowed_iff` |
+| R26 | Changing a due payment keeps the data consistent, keeps its number, contract and paid amount, leaves every other due payment exactly as it was, and changes the forecast by exactly the difference between its old unpaid part on its old due day and its new unpaid part on its new due day. | Rent of −500.00 with −200.00 paid, changed to −450.00: unpaid goes from −300.00 to −250.00, so forecasts from its due day on rise by 50.00. | `editDue_spec` |
+
+Theorems are in `ProvedPayments/Change.lean`.
+
 ## Not covered by proofs
 
 - The Rust shell and the window: that the window shows the numbers the core
@@ -113,7 +129,10 @@ Theorems are in `ProvedPayments/Store.lean`.
   a payment is stored completely or not at all. These are covered by tests.
 - Contracts, descriptions and the record of actual payments, which the core
   does not know about. The database itself refuses a due payment or actual
-  payment for a contract that does not exist.
+  payment for a contract that does not exist. The shell refuses to delete a
+  contract that still has due payments or recorded payments; renaming a
+  contract or changing a note changes no number.
+- Actual payments cannot be changed or removed once recorded.
 - Reading an amount from text such as `-500.00`.
 - The boundary in `ProvedPayments/Ffi.lean` and `shell/shim.c`: results are
   returned as 64-bit integers, which wrap around above roughly 9.2 × 10¹⁸

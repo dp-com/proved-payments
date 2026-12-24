@@ -66,6 +66,22 @@ impl EntryForm {
     }
 }
 
+/// What a click in a table row or form asks for.
+enum Click {
+    Submit,
+    Cancel,
+    Edit(u64),
+    AskDelete(u64),
+    Delete(u64),
+}
+
+/// Something the user was asked to confirm deleting.
+#[derive(Clone, Copy, PartialEq)]
+enum Pending {
+    Due(u64),
+    Contract(u64),
+}
+
 /// One line of the forecast table.
 struct ForecastRow {
     day: i64,
@@ -95,6 +111,11 @@ pub struct App {
     due_form: EntryForm,
     pay_form: EntryForm,
     forecast_date: String,
+    /// The due payment being edited in the form, if any.
+    editing_due: Option<u64>,
+    /// The contract being renamed in the form, if any.
+    renaming: Option<u64>,
+    confirm: Option<Pending>,
 
     #[cfg(debug_assertions)]
     frames: u32,
@@ -118,6 +139,9 @@ impl App {
             due_form: EntryForm::new(today),
             pay_form: EntryForm::new(today),
             forecast_date: Date::from_day(today).to_string(),
+            editing_due: None,
+            renaming: None,
+            confirm: None,
             #[cfg(debug_assertions)]
             frames: 0,
         };
@@ -168,16 +192,95 @@ impl App {
         self.finish(outcome);
     }
 
-    fn add_contract(&mut self) {
+    /// Adds a contract, or renames the one being renamed.
+    fn save_contract(&mut self) {
         let name = self.contract_text.trim().to_string();
         let outcome = if name.is_empty() {
             Err("Enter a description for the contract.".to_string())
+        } else if let Some(id) = self.renaming {
+            self.store.rename_contract(id, &name).map_err(|e| e.to_string()).map(|_| {
+                self.contract_text.clear();
+                self.renaming = None;
+                format!("Contract {id} is now called {name}.")
+            })
         } else {
             self.store.add_contract(&name).map_err(|e| e.to_string()).map(|id| {
                 self.contract_text.clear();
                 format!("Added contract {id}: {name}.")
             })
         };
+        self.finish(outcome);
+    }
+
+    fn start_rename(&mut self, id: u64) {
+        self.contract_text = self.contract_name(id);
+        self.renaming = Some(id);
+        self.confirm = None;
+    }
+
+    fn delete_contract(&mut self, id: u64) {
+        self.confirm = None;
+        if self.renaming == Some(id) {
+            self.renaming = None;
+            self.contract_text.clear();
+        }
+        let outcome = self
+            .store
+            .delete_contract(id)
+            .map(|_| format!("Deleted contract {id}."))
+            .map_err(|e| e.to_string());
+        self.finish(outcome);
+    }
+
+    /// Puts a due payment into the form for editing.
+    fn start_edit_due(&mut self, id: u64) {
+        let Some(s) = self.dues.iter().find(|s| s.due.id == id) else { return };
+        self.due_form = EntryForm {
+            contract: Some(s.due.contract_id),
+            money_out: s.due.amount <= 0,
+            amount: money(s.due.amount).trim_start_matches('-').to_string(),
+            date: Date::from_day(s.due.due_day).to_string(),
+            note: s.description.clone(),
+        };
+        self.editing_due = Some(id);
+        self.confirm = None;
+    }
+
+    fn cancel_edit_due(&mut self) {
+        self.editing_due = None;
+        self.due_form = EntryForm::new(self.today);
+    }
+
+    /// Adds a due payment, or saves the one being edited.
+    fn save_due(&mut self) {
+        match self.editing_due {
+            None => self.add_due(),
+            Some(id) => {
+                let outcome = self.due_form.read().and_then(|(_, cents, day)| {
+                    let p = self
+                        .store
+                        .edit_due(id, cents, day, Some(self.due_form.note.trim()))
+                        .map_err(|e| e.to_string())?;
+                    Ok(format!("Changed due payment {}: {} on {}.", p.id, money(p.amount), Date::from_day(p.due_day)))
+                });
+                if outcome.is_ok() {
+                    self.cancel_edit_due();
+                }
+                self.finish(outcome);
+            }
+        }
+    }
+
+    fn delete_due(&mut self, id: u64) {
+        self.confirm = None;
+        if self.editing_due == Some(id) {
+            self.cancel_edit_due();
+        }
+        let outcome = self
+            .store
+            .delete_due(id)
+            .map(|_| format!("Deleted due payment {id}."))
+            .map_err(|e| e.to_string());
         self.finish(outcome);
     }
 
@@ -340,44 +443,75 @@ impl App {
                     .desired_width(260.0)
                     .hint_text("Description, e.g. Rent"),
             );
-            if ui.button("Add contract").clicked() {
-                self.add_contract();
+            if self.renaming.is_some() {
+                if ui.button("Save name").clicked() {
+                    self.save_contract();
+                }
+                if ui.button("Cancel").clicked() {
+                    self.renaming = None;
+                    self.contract_text.clear();
+                }
+            } else if ui.button("Add contract").clicked() {
+                self.save_contract();
             }
         });
         ui.add_space(12.0);
+        let mut click = None;
         TableBuilder::new(ui)
             .striped(true)
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::initial(50.0))
+            .column(Column::initial(300.0).clip(true))
             .column(Column::remainder())
             .header(22.0, |mut header| {
                 header.col(|ui| { ui.strong("No."); });
                 header.col(|ui| { ui.strong("Description"); });
+                header.col(|_| {});
             })
             .body(|mut body| {
                 for c in &self.contracts {
                     body.row(26.0, |mut row| {
                         row.col(|ui| { ui.label(c.id.to_string()); });
                         row.col(|ui| { ui.label(&c.description); });
+                        row.col(|ui| {
+                            row_buttons(ui, c.id, "Rename", self.confirm == Some(Pending::Contract(c.id)), &mut click);
+                        });
                     });
                 }
             });
+        match click {
+            Some(Click::Edit(id)) => self.start_rename(id),
+            Some(Click::AskDelete(id)) => self.confirm = Some(Pending::Contract(id)),
+            Some(Click::Delete(id)) => self.delete_contract(id),
+            Some(Click::Cancel) => self.confirm = None,
+            _ => {}
+        }
     }
 
     fn draw_dues(&mut self, ui: &mut egui::Ui) {
         title(ui, "Due payments");
-        if entry_form(ui, "due", &mut self.due_form, &self.contracts, "Due date", "Add due payment") {
-            self.add_due();
+        let mut click = None;
+        let editing = self.editing_due.is_some();
+        let button = if editing { "Save changes" } else { "Add due payment" };
+        if let Some(id) = self.editing_due {
+            ui.label(RichText::new(format!("Changing due payment {id}. Its contract stays the same.")).color(ACCENT));
+            ui.add_space(4.0);
+        }
+        match entry_form(ui, "due", &mut self.due_form, &self.contracts, "Due date", button, editing) {
+            Some(Click::Submit) => self.save_due(),
+            Some(Click::Cancel) => self.cancel_edit_due(),
+            _ => {}
         }
         ui.add_space(12.0);
         TableBuilder::new(ui)
             .striped(true)
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial(40.0))
-            .column(Column::initial(130.0).clip(true))
-            .column(Column::initial(90.0))
-            .columns(Column::initial(90.0), 3)
+            .column(Column::exact(32.0))
+            .column(Column::initial(110.0).clip(true))
+            .column(Column::exact(82.0))
+            .columns(Column::exact(84.0), 3)
             .column(Column::remainder().clip(true))
+            .column(Column::exact(130.0))
             .header(22.0, |mut header| {
                 header.col(|ui| { ui.strong("No."); });
                 header.col(|ui| { ui.strong("Contract"); });
@@ -386,6 +520,7 @@ impl App {
                 header.col(|ui| { right(ui, |ui| { ui.strong("Paid"); }); });
                 header.col(|ui| { right(ui, |ui| { ui.strong("Unpaid"); }); });
                 header.col(|ui| { ui.strong("Note"); });
+                header.col(|_| {});
             })
             .body(|mut body| {
                 for s in &self.dues {
@@ -409,14 +544,26 @@ impl App {
                             }
                         });
                         row.col(|ui| { ui.label(&s.description); });
+                        row.col(|ui| {
+                            row_buttons(ui, p.id, "Edit", self.confirm == Some(Pending::Due(p.id)), &mut click);
+                        });
                     });
                 }
             });
+        match click {
+            Some(Click::Edit(id)) => self.start_edit_due(id),
+            Some(Click::AskDelete(id)) => self.confirm = Some(Pending::Due(id)),
+            Some(Click::Delete(id)) => self.delete_due(id),
+            Some(Click::Cancel) => self.confirm = None,
+            _ => {}
+        }
     }
 
     fn draw_payments(&mut self, ui: &mut egui::Ui) {
         title(ui, "Actual payments");
-        if entry_form(ui, "pay", &mut self.pay_form, &self.contracts, "Date paid", "Record payment") {
+        if let Some(Click::Submit) =
+            entry_form(ui, "pay", &mut self.pay_form, &self.contracts, "Date paid", "Record payment", false)
+        {
             self.record_payment();
         }
         ui.label(
@@ -534,7 +681,29 @@ fn stat_card(ui: &mut egui::Ui, title: &str, value: &str, color: Color32) {
         });
 }
 
-/// Draws the fields of an entry form. Returns true when its button is clicked.
+/// The buttons at the end of a table row: edit and delete, or the question
+/// that follows a click on delete.
+fn row_buttons(ui: &mut egui::Ui, id: u64, edit: &str, asking: bool, click: &mut Option<Click>) {
+    if asking {
+        ui.label(RichText::new("Delete?").color(BAD));
+        if ui.small_button("Yes").clicked() {
+            *click = Some(Click::Delete(id));
+        }
+        if ui.small_button("No").clicked() {
+            *click = Some(Click::Cancel);
+        }
+    } else {
+        if ui.small_button(edit).clicked() {
+            *click = Some(Click::Edit(id));
+        }
+        if ui.small_button("Delete").clicked() {
+            *click = Some(Click::AskDelete(id));
+        }
+    }
+}
+
+/// Draws the fields of an entry form and reports a click on its buttons.
+/// While `editing`, the contract cannot be changed and a cancel button shows.
 fn entry_form(
     ui: &mut egui::Ui,
     id: &str,
@@ -542,8 +711,9 @@ fn entry_form(
     contracts: &[Contract],
     date_label: &str,
     button: &str,
-) -> bool {
-    let mut clicked = false;
+    editing: bool,
+) -> Option<Click> {
+    let mut clicked = None;
     egui::Frame::none()
         .fill(Color32::from_rgb(34, 34, 38))
         .rounding(Rounding::same(8.0))
@@ -559,10 +729,12 @@ fn entry_form(
                     .and_then(|id| contracts.iter().find(|c| c.id == id))
                     .map(|c| c.description.as_str())
                     .unwrap_or("Choose contract");
-                egui::ComboBox::from_id_source(id).selected_text(chosen).show_ui(ui, |ui| {
-                    for c in contracts {
-                        ui.selectable_value(&mut form.contract, Some(c.id), &c.description);
-                    }
+                ui.add_enabled_ui(!editing, |ui| {
+                    egui::ComboBox::from_id_source(id).selected_text(chosen).show_ui(ui, |ui| {
+                        for c in contracts {
+                            ui.selectable_value(&mut form.contract, Some(c.id), &c.description);
+                        }
+                    });
                 });
                 ui.radio_value(&mut form.money_out, true, "Money out");
                 ui.radio_value(&mut form.money_out, false, "Money in");
@@ -570,7 +742,12 @@ fn entry_form(
                 ui.label(date_label);
                 ui.add(egui::TextEdit::singleline(&mut form.date).desired_width(90.0).hint_text("YYYY-MM-DD"));
                 ui.add(egui::TextEdit::singleline(&mut form.note).desired_width(140.0).hint_text("Note (optional)"));
-                clicked = ui.button(button).clicked();
+                if ui.button(button).clicked() {
+                    clicked = Some(Click::Submit);
+                }
+                if editing && ui.button("Cancel").clicked() {
+                    clicked = Some(Click::Cancel);
+                }
             });
         });
     clicked
@@ -638,7 +815,7 @@ pub fn run(db: &Path) -> Result<(), String> {
     let opened = Store::open(db).map_err(|e| format!("{}: {e}", db.display()));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 640.0])
+            .with_inner_size([1080.0, 660.0])
             .with_min_inner_size([640.0, 420.0]),
         ..Default::default()
     };
@@ -683,8 +860,20 @@ mod tests {
         let mut app = app();
         app.pay_form = EntryForm { contract: Some(1), amount: "700".into(), ..EntryForm::new(TODAY) };
         app.record_payment();
+        app.confirm = Some(Pending::Due(2));
         for (tab, _) in TABS {
             app.tab = tab;
+            if tab == Tab::Contracts {
+                app.confirm = Some(Pending::Contract(1));
+                app.start_rename(2);
+            }
+            if tab == Tab::Payments {
+                app.start_edit_due(2);
+                app.tab = Tab::Dues;
+                let ctx = egui::Context::default();
+                let _ = ctx.run(egui::RawInput::default(), |ctx| app.ui(ctx));
+                app.tab = tab;
+            }
             let ctx = egui::Context::default();
             for _ in 0..2 {
                 let _ = ctx.run(egui::RawInput::default(), |ctx| app.ui(ctx));
@@ -715,7 +904,7 @@ mod tests {
         assert_eq!(app.balance, 200_000);
 
         app.contract_text = " Insurance ".into();
-        app.add_contract();
+        app.save_contract();
         assert_eq!(app.contracts.last().unwrap().description, "Insurance");
 
         app.due_form = EntryForm {
@@ -739,6 +928,65 @@ mod tests {
     }
 
     #[test]
+    fn due_payments_can_be_edited_and_deleted_from_the_window() {
+        let mut app = app();
+        app.pay_form = EntryForm { contract: Some(1), amount: "200".into(), ..EntryForm::new(TODAY) };
+        app.record_payment(); // -200.00 on due payment 1
+
+        // Editing fills the form with what is stored.
+        app.start_edit_due(1);
+        assert_eq!(app.due_form.amount, "500.00");
+        assert!(app.due_form.money_out);
+        assert_eq!((app.due_form.date.as_str(), app.due_form.note.as_str()), ("1970-01-11", "January"));
+
+        // Less than what was paid is refused and the form stays open.
+        app.due_form.amount = "150".into();
+        app.save_due();
+        assert!(failed(&app));
+        assert_eq!(app.editing_due, Some(1));
+        assert_eq!(app.dues[0].due.amount, -50_000);
+
+        app.due_form.amount = "450".into();
+        app.due_form.date = "1970-01-13".into();
+        app.due_form.note = "Jan".into();
+        app.save_due();
+        assert!(!failed(&app));
+        assert_eq!(app.editing_due, None);
+        let d = &app.dues[0];
+        assert_eq!((d.due.id, d.due.amount, d.due.due_day, d.due.paid), (1, -45_000, 12, -20_000));
+        assert_eq!(d.description, "Jan");
+        assert!(app.due_form.amount.is_empty());
+
+        // A partly paid due payment cannot be deleted; an unpaid one can.
+        app.delete_due(1);
+        assert!(failed(&app));
+        assert_eq!(app.dues.len(), 4);
+        app.delete_due(4);
+        assert!(!failed(&app));
+        assert_eq!(app.dues.len(), 3);
+    }
+
+    #[test]
+    fn contracts_can_be_renamed_and_deleted_from_the_window() {
+        let mut app = app();
+        app.start_rename(1);
+        assert_eq!(app.contract_text, "Rent");
+        app.contract_text = "Flat rent".into();
+        app.save_contract();
+        assert!(!failed(&app));
+        assert_eq!((app.contracts.len(), app.contracts[0].description.as_str()), (2, "Flat rent"));
+        assert_eq!(app.renaming, None);
+
+        app.delete_contract(1); // in use
+        assert!(failed(&app));
+        app.contract_text = "Spare".into();
+        app.save_contract();
+        app.delete_contract(3);
+        assert!(!failed(&app));
+        assert_eq!(app.contracts.len(), 2);
+    }
+
+    #[test]
     fn bad_input_is_reported_and_stores_nothing() {
         let mut app = app();
         let try_due = |app: &mut App, contract, amount: &str, date: &str| {
@@ -757,7 +1005,7 @@ mod tests {
         app.set_balance();
         assert!(failed(&app));
         app.contract_text = "  ".into();
-        app.add_contract();
+        app.save_contract();
         assert!(failed(&app));
         assert_eq!((app.balance, app.contracts.len()), (100_000, 2));
     }

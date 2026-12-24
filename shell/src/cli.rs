@@ -13,8 +13,12 @@ Without a command, the window opens.
   balance                              show today's balance
   balance AMOUNT                       set today's real balance
   contract DESCRIPTION                 add a contract
+  contract rename CONTRACT DESCRIPTION rename a contract
+  contract delete CONTRACT             delete a contract that is not in use
   contracts                            list contracts
   due CONTRACT AMOUNT DATE [NOTE]      add a due payment
+  due edit ID AMOUNT DATE [NOTE]       change a due payment's amount and date
+  due delete ID                        delete a due payment nothing was paid on
   dues                                 list due payments
   pay CONTRACT AMOUNT DATE [NOTE]      record an actual payment
   payments                             list actual payments
@@ -26,6 +30,10 @@ The database is proved_payments.db in the current directory unless --db is given
 
 fn contract(s: &str) -> Result<u64, String> {
     s.parse().map_err(|_| format!("`{s}` is not a contract number"))
+}
+
+fn number(s: &str) -> Result<u64, String> {
+    s.parse().map_err(|_| format!("`{s}` is not a due payment number"))
 }
 
 pub fn run(db: &Path, args: &[&str]) -> Result<(), String> {
@@ -40,6 +48,22 @@ pub fn run(db: &Path, args: &[&str]) -> Result<(), String> {
         ["balance", a] => {
             s.set_balance(amount(a)?).map_err(e)?;
             println!("Balance today: {}", money(s.balance().map_err(e)?));
+        }
+        ["contract", "rename", c, description] => {
+            s.rename_contract(contract(c)?, description).map_err(e)?;
+            println!("Contract {c}: {description}");
+        }
+        ["contract", "delete", c] => {
+            s.delete_contract(contract(c)?).map_err(e)?;
+            println!("Deleted contract {c}.");
+        }
+        ["due", "edit", id, a, d, note @ ..] if note.len() <= 1 => {
+            let p = s.edit_due(number(id)?, amount(a)?, day(d)?, note.first().copied()).map_err(e)?;
+            println!("Due payment {}: {} on {}", p.id, money(p.amount), Date::from_day(p.due_day));
+        }
+        ["due", "delete", id] => {
+            s.delete_due(number(id)?).map_err(e)?;
+            println!("Deleted due payment {id}.");
         }
         ["contract", description] => {
             let id = s.add_contract(description).map_err(e)?;

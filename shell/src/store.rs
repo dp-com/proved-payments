@@ -56,6 +56,8 @@ pub enum Error {
     /// The balance would not fit in the stored number.
     TooLarge,
     File(String),
+    /// The change is not allowed; the text says why.
+    Refused(String),
 }
 
 impl fmt::Display for Error {
@@ -69,6 +71,7 @@ impl fmt::Display for Error {
                  due payment is overpaid or paid in the wrong direction); nothing was changed"
             ),
             Error::UnknownContract(c) => write!(f, "there is no contract {c}"),
+            Error::Refused(why) => write!(f, "{why}"),
             Error::File(why) => write!(f, "file error: {why}"),
             Error::TooLarge => write!(f, "the balance would be too large to store"),
         }
@@ -154,6 +157,34 @@ impl Store {
         Ok(self.conn.last_insert_rowid() as u64)
     }
 
+    pub fn rename_contract(&self, id: u64, description: &str) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE contracts SET description = ?1 WHERE id = ?2",
+            params![description, id as i64],
+        )?;
+        if n == 1 { Ok(()) } else { Err(Error::UnknownContract(id)) }
+    }
+
+    /// Deletes a contract that has no due payments and no recorded payments.
+    pub fn delete_contract(&mut self, id: u64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        require_contract(&tx, id)?;
+        let used: i64 = tx.query_row(
+            "SELECT (SELECT count(*) FROM due_payments WHERE contract_id = ?1)
+                  + (SELECT count(*) FROM actual_payments WHERE contract_id = ?1)",
+            [id as i64],
+            |r| r.get(0),
+        )?;
+        if used != 0 {
+            return Err(Error::Refused(format!(
+                "Contract {id} still has due payments or recorded payments, so it cannot be deleted."
+            )));
+        }
+        tx.execute("DELETE FROM contracts WHERE id = ?1", [id as i64])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn contracts(&self) -> Result<Vec<Contract>> {
         let mut stmt = self.conn.prepare("SELECT id, description FROM contracts ORDER BY id")?;
         let rows = stmt.query_map([], |r| {
@@ -193,6 +224,60 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![new.id as i64, new.contract_id as i64, new.amount, new.due_day, new.paid, description],
         )?;
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// Deletes a due payment on which nothing has been paid.
+    pub fn delete_due(&mut self, id: u64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let dues: Vec<DuePayment> = load_dues(&tx)?.into_iter().map(|s| s.due).collect();
+        let Some(after) = core::remove_due(&dues, id) else {
+            return Err(Error::Refused(if dues.iter().any(|p| p.id == id) {
+                format!("Something has already been paid on due payment {id}, so it cannot be deleted.")
+            } else {
+                format!("There is no due payment {id}.")
+            }));
+        };
+        // The core removes that one due payment and changes no other (R24).
+        assert_eq!(after.len() + 1, dues.len());
+        assert!(after.iter().all(|p| p.id != id));
+        let n = tx.execute("DELETE FROM due_payments WHERE id = ?1", [id as i64])?;
+        assert_eq!(n, 1);
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Changes the amount and due day of a due payment, and its description
+    /// if one is given. Returns the due payment as stored afterwards.
+    pub fn edit_due(
+        &mut self,
+        id: u64,
+        amount: i64,
+        due_day: i64,
+        description: Option<&str>,
+    ) -> Result<DuePayment> {
+        let tx = self.conn.transaction()?;
+        let dues: Vec<DuePayment> = load_dues(&tx)?.into_iter().map(|s| s.due).collect();
+        let Some(after) = core::edit_due(&dues, id, amount, due_day) else {
+            return Err(Error::Refused(if dues.iter().any(|p| p.id == id) {
+                format!(
+                    "What has already been paid on due payment {id} does not fit within the new amount."
+                )
+            } else {
+                format!("There is no due payment {id}.")
+            }));
+        };
+        // The core changes only the terms of that one due payment (R26).
+        let new = after.iter().find(|p| p.id == id).expect("edited due payment").clone();
+        let n = tx.execute(
+            "UPDATE due_payments SET amount_cents = ?1, due_day = ?2 WHERE id = ?3",
+            params![new.amount, new.due_day, id as i64],
+        )?;
+        assert_eq!(n, 1);
+        if let Some(text) = description {
+            tx.execute("UPDATE due_payments SET description = ?1 WHERE id = ?2", params![text, id as i64])?;
+        }
         tx.commit()?;
         Ok(new)
     }
@@ -397,6 +482,62 @@ mod tests {
             .unwrap();
         assert!(matches!(Store::open(&path), Err(Error::Inconsistent)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_due_payment_needs_it_unpaid() {
+        let mut s = sample();
+        s.pay(1, -70_000, 12, "").unwrap(); // pays #1 fully and #3 partly
+        assert!(matches!(s.delete_due(1), Err(Error::Refused(_))));
+        assert!(matches!(s.delete_due(3), Err(Error::Refused(_))));
+        assert!(matches!(s.delete_due(9), Err(Error::Refused(_))));
+        assert_eq!(s.dues().unwrap().len(), 4);
+
+        let before = s.forecast(70).unwrap();
+        s.delete_due(4).unwrap();
+        let ids: Vec<u64> = s.dues().unwrap().iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(s.forecast(70).unwrap(), before + 50_000);
+        assert_eq!(s.balance().unwrap(), 30_000);
+    }
+
+    #[test]
+    fn editing_a_due_payment_keeps_what_was_paid() {
+        let mut s = sample();
+        s.pay(1, -70_000, 12, "").unwrap(); // #3 has -200.00 paid
+        assert!(matches!(s.edit_due(3, -10_000, 40, None), Err(Error::Refused(_))));
+        assert!(matches!(s.edit_due(3, 50_000, 40, None), Err(Error::Refused(_))));
+        assert!(matches!(s.edit_due(9, -1, 40, None), Err(Error::Refused(_))));
+        assert_eq!(s.stored_dues().unwrap()[2].due.amount, -50_000);
+
+        let p = s.edit_due(3, -45_000, 41, None).unwrap();
+        assert_eq!((p.id, p.contract_id, p.amount, p.due_day, p.paid), (3, 1, -45_000, 41, -20_000));
+        assert_eq!(s.stored_dues().unwrap()[2].description, "February"); // kept
+        s.edit_due(3, -45_000, 41, Some("Feb")).unwrap();
+        let d = s.stored_dues().unwrap();
+        assert_eq!(d[2].description, "Feb");
+        assert_eq!(d[2].due, p);
+        assert_eq!(d[0].due.paid, -50_000); // others untouched
+        assert_eq!(s.payments().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn contracts_can_be_renamed_and_deleted_only_when_unused() {
+        let mut s = sample();
+        s.rename_contract(1, "Flat rent").unwrap();
+        assert_eq!(s.contracts().unwrap()[0].description, "Flat rent");
+        assert!(matches!(s.rename_contract(9, "x"), Err(Error::UnknownContract(9))));
+
+        assert!(matches!(s.delete_contract(2), Err(Error::Refused(_)))); // has a due payment
+        let spare = s.add_contract("Spare").unwrap();
+        s.delete_contract(spare).unwrap();
+        assert_eq!(s.contracts().unwrap().len(), 2);
+        assert!(matches!(s.delete_contract(spare), Err(Error::UnknownContract(_))));
+
+        // A contract with only a recorded payment is still in use.
+        let gift = s.add_contract("Gift").unwrap();
+        s.pay(gift, 1_000, 5, "").unwrap();
+        assert!(matches!(s.delete_contract(gift), Err(Error::Refused(_))));
     }
 
     #[test]
