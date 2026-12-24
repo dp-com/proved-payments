@@ -22,6 +22,7 @@ reference for features.
   theorem, and what is not covered by proofs.
 - `shell/`: Rust program that calls the Lean core. `src/core.rs` wraps the
   core, `src/store.rs` is the SQLite database, `src/gui.rs` is the window,
+  `src/import.rs` reads a database of the earlier app,
   `src/cli.rs` is the command-line interface.
 
 ## Check the proofs
@@ -72,6 +73,17 @@ The same actions are available as commands:
 Data is kept in `proved_payments.db` in the current directory, or in the file
 given with `--db FILE`. Amounts are stored as whole cents and dates as day
 numbers. Database files are ignored by git, so personal data is not committed.
+
+### Import from the earlier app
+
+    pp import OLD.db                 # shows what the file holds, changes nothing
+    pp import OLD.db in out in in    # one direction per contract, in the order shown
+
+The earlier app did not record whether a payment was money in or money out,
+so a direction is given for each contract. Import works only into an empty
+database, never changes the old file, and does not touch the balance: set
+today's real balance afterwards. Imported actual payments are kept as
+history and cannot be undone. In the window: "Import from earlier app…".
 
 ## Build for distribution
 

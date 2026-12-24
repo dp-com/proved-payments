@@ -8,6 +8,7 @@
 //! This file is not covered by proofs.
 
 use crate::core::{self, Date, DuePayment, Every};
+use crate::import::OldData;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::fmt;
 use std::path::Path;
@@ -295,6 +296,80 @@ impl Store {
         Ok(new)
     }
 
+    /// Whether nothing has been entered yet: no contract, due payment or
+    /// actual payment.
+    pub fn is_empty(&self) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT (SELECT count(*) FROM contracts) + (SELECT count(*) FROM due_payments)
+                  + (SELECT count(*) FROM actual_payments)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n == 0)
+    }
+
+    /// Takes over the contracts, due payments and actual payments of the
+    /// earlier app, keeping their numbers. Amounts of the contracts listed
+    /// in `money_out` become negative. Only into an empty database, and all
+    /// or nothing.
+    ///
+    /// The balance is not touched. Imported actual payments are history:
+    /// they are not applied to due payments (the due payments bring their
+    /// own paid amounts) and cannot be undone.
+    pub fn import(&mut self, old: &OldData, money_out: &[u64]) -> Result<()> {
+        if !self.is_empty()? {
+            return Err(Error::Refused(
+                "Data can only be imported into an empty database: one with no contracts, \
+                 due payments or actual payments yet."
+                    .into(),
+            ));
+        }
+        let signed = |contract: u64, cents: i64| if money_out.contains(&contract) { -cents } else { cents };
+        let tx = self.conn.transaction()?;
+        for c in &old.contracts {
+            tx.execute(
+                "INSERT INTO contracts (id, description) VALUES (?1, ?2)",
+                params![c.id as i64, c.description],
+            )?;
+        }
+        for d in &old.dues {
+            tx.execute(
+                "INSERT INTO due_payments (id, contract_id, amount_cents, due_day, paid_cents, description)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    d.id as i64,
+                    d.contract_id as i64,
+                    signed(d.contract_id, d.amount),
+                    d.day,
+                    signed(d.contract_id, d.paid),
+                    d.description
+                ],
+            )?;
+        }
+        for p in &old.payments {
+            tx.execute(
+                "INSERT INTO actual_payments (id, contract_id, amount_cents, day, credit_cents, description, parts_known)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, 0)",
+                params![p.id as i64, p.contract_id as i64, signed(p.contract_id, p.amount), p.day, p.description],
+            )?;
+        }
+        // The core decides whether the imported due payments are usable
+        // (R18): reading them back runs its check.
+        match load_dues(&tx) {
+            Ok(_) => {}
+            Err(Error::Inconsistent) => {
+                return Err(Error::Refused(
+                    "The due payments in the file are not consistent: one of them has more paid \
+                     than is due, or a negative amount paid. Nothing was imported."
+                        .into(),
+                ))
+            }
+            Err(other) => return Err(other),
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Deletes a due payment on which nothing has been paid.
     pub fn delete_due(&mut self, id: u64) -> Result<()> {
         let tx = self.conn.transaction()?;
@@ -485,7 +560,8 @@ fn undo_in(tx: &Transaction, id: u64) -> Result<()> {
     };
     if !parts_known {
         return Err(Error::Refused(format!(
-            "Payment {id} was recorded by an earlier version of this program, which did not              keep track of where it went, so it cannot be undone or changed."
+            "Payment {id} was imported, or recorded by an earlier version of this program, so where \
+             it went is not known and it cannot be undone or changed."
         )));
     }
     let parts: Vec<core::Part> = {
@@ -624,6 +700,43 @@ mod tests {
         assert!(matches!(s.add_recurring(1, -100, start, Every::Days(1), MAX_RECURRING + 1, ""), Err(Error::Refused(_))));
         assert!(matches!(s.add_recurring(9, -100, start, Every::Days(1), 2, ""), Err(Error::UnknownContract(9))));
         assert_eq!(s.stored_dues().unwrap().len(), n);
+    }
+
+    #[test]
+    fn data_of_the_earlier_app_is_imported_all_or_nothing() {
+        use crate::import::{read, tests::old_file};
+        let path = old_file("store", "");
+        let old = read(&path).unwrap();
+        let mut s = Store::in_memory();
+        s.set_balance(12_345).unwrap();
+        s.import(&old, &[2]).unwrap();
+        assert_eq!(s.balance().unwrap(), 12_345);
+        let names: Vec<_> = s.contracts().unwrap().into_iter().map(|c| (c.id, c.description)).collect();
+        assert_eq!(names, vec![(1, "Tenant".to_string()), (2, "Cleaner".to_string())]);
+        let dues = s.dues().unwrap();
+        assert_eq!((dues[0].id, dues[0].amount, dues[0].paid), (1, 50_000, 20_000));
+        assert_eq!((dues[1].id, dues[1].amount, dues[1].paid), (2, -8_010, 0));
+        let pays = s.payments().unwrap();
+        assert_eq!(pays.len(), 2);
+        assert!(pays.iter().all(|p| !p.can_undo && p.credit == 0));
+        assert!(pays.iter().any(|p| p.id == 2 && p.amount == -1_999));
+        assert!(matches!(s.undo_payment(1), Err(Error::Refused(_))));
+        // The program goes on working with the imported data.
+        assert_eq!(s.forecast(100_000).unwrap(), 12_345 + 30_000 - 8_010);
+        assert_eq!(s.pay(1, 30_000, 20_600, "rest").unwrap(), 0);
+        assert_eq!(s.add_due(2, -100, 20_700, "").unwrap().id, 3);
+
+        // Not into a database that is in use.
+        assert!(matches!(s.import(&old, &[]), Err(Error::Refused(_))));
+        std::fs::remove_file(path).unwrap();
+
+        // An overpaid due payment is refused by the core and nothing is stored.
+        let path = old_file("overpaid", "INSERT INTO due_payments VALUES (3, 1, 5.0, '2025-02-03', 6.0, 0, NULL);");
+        let old = read(&path).unwrap();
+        let mut s = Store::in_memory();
+        assert!(matches!(s.import(&old, &[]), Err(Error::Refused(_))));
+        assert!(s.is_empty().unwrap());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -3,6 +3,7 @@
 mod cli;
 mod core;
 mod gui;
+mod import;
 mod store;
 mod text;
 

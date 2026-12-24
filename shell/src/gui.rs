@@ -5,6 +5,7 @@
 //! stored data directly from the window.
 
 use crate::core::{self, Date, DuePayment, Every};
+use crate::import::{self, OldData};
 use crate::store::{ActualPayment, Contract, Store, StoredDue};
 use crate::text::{self, money};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Rounding, Vec2};
@@ -113,6 +114,15 @@ impl RepeatForm {
     }
 }
 
+/// A database of the earlier app, read and waiting for the user to say which
+/// contracts are money out.
+struct ImportForm {
+    file: String,
+    old: OldData,
+    /// One entry per contract of `old`: true for money out.
+    money_out: Vec<bool>,
+}
+
 /// What a click in a table row or form asks for.
 enum Click {
     Submit,
@@ -167,6 +177,7 @@ pub struct App {
     /// The contract being renamed in the form, if any.
     renaming: Option<u64>,
     confirm: Option<Pending>,
+    importing: Option<ImportForm>,
 
     #[cfg(debug_assertions)]
     frames: u32,
@@ -195,6 +206,7 @@ impl App {
             editing_payment: None,
             renaming: None,
             confirm: None,
+            importing: None,
             #[cfg(debug_assertions)]
             frames: 0,
         };
@@ -464,6 +476,106 @@ impl App {
         self.finish(outcome);
     }
 
+    fn choose_import(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().add_filter("Database", &["db"]).pick_file() {
+            self.start_import(&path);
+        }
+    }
+
+    /// Reads a database of the earlier app and shows what it holds.
+    fn start_import(&mut self, path: &Path) {
+        let empty = self.store.is_empty().map_err(|e| e.to_string());
+        let outcome = empty.and_then(|empty| {
+            if !empty {
+                return Err("Data can only be imported into an empty database: one with no contracts, \
+                            due payments or actual payments yet."
+                    .to_string());
+            }
+            let old = import::read(path)?;
+            let money_out = vec![false; old.contracts.len()];
+            self.importing = Some(ImportForm { file: path.display().to_string(), old, money_out });
+            Ok("Choose the direction of each contract, then import.".to_string())
+        });
+        self.finish(outcome);
+    }
+
+    fn confirm_import(&mut self) {
+        let Some(form) = self.importing.take() else { return };
+        let money_out: Vec<u64> =
+            form.old.contracts.iter().zip(&form.money_out).filter(|(_, out)| **out).map(|(c, _)| c.id).collect();
+        let outcome = self
+            .store
+            .import(&form.old, &money_out)
+            .map(|_| {
+                format!(
+                    "Imported {} contracts, {} due payments and {} actual payments. Now set today's real balance.",
+                    form.old.contracts.len(),
+                    form.old.dues.len(),
+                    form.old.payments.len()
+                )
+            })
+            .map_err(|e| e.to_string());
+        self.tab = Tab::Dashboard;
+        self.finish(outcome);
+    }
+
+    fn draw_import(&mut self, ui: &mut egui::Ui) {
+        title(ui, "Import from the earlier app");
+        let Some(form) = self.importing.as_mut() else { return };
+        ui.label(RichText::new(&form.file).color(MUTED));
+        ui.add_space(8.0);
+        ui.label(
+            "The earlier app did not record whether a payment was money in or money out. \
+             Choose it for each contract; it applies to all its due payments and actual payments.",
+        );
+        ui.add_space(12.0);
+        egui::Grid::new("import").num_columns(5).spacing([24.0, 8.0]).striped(true).show(ui, |ui| {
+            ui.strong("No.");
+            ui.strong("Contract");
+            ui.strong("Due payments");
+            ui.strong("Actual payments");
+            ui.strong("Direction");
+            ui.end_row();
+            for (c, out) in form.old.contracts.iter().zip(form.money_out.iter_mut()) {
+                ui.label(c.id.to_string());
+                ui.label(&c.description);
+                ui.label(form.old.dues.iter().filter(|d| d.contract_id == c.id).count().to_string());
+                ui.label(form.old.payments.iter().filter(|p| p.contract_id == c.id).count().to_string());
+                ui.horizontal(|ui| {
+                    ui.radio_value(out, false, "Money in");
+                    ui.radio_value(out, true, "Money out");
+                });
+                ui.end_row();
+            }
+        });
+        ui.add_space(12.0);
+        for (table, rows) in &form.old.ignored {
+            ui.label(RichText::new(format!("Not imported: table `{table}` ({rows} rows), which this program has no use for.")).color(MUTED));
+        }
+        ui.label(RichText::new(
+            "Imported actual payments are kept as history: they do not change the balance or the due payments, \
+             and cannot be undone or corrected afterwards. The file itself is not changed.",
+        ).color(MUTED));
+        ui.add_space(12.0);
+        let mut go = None;
+        ui.horizontal(|ui| {
+            if ui.button("Import").clicked() {
+                go = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                go = Some(false);
+            }
+        });
+        match go {
+            Some(true) => self.confirm_import(),
+            Some(false) => {
+                self.importing = None;
+                self.message = Some((false, "Nothing was imported.".into()));
+            }
+            None => {}
+        }
+    }
+
     fn contract_name(&self, id: u64) -> String {
         self.contracts
             .iter()
@@ -491,6 +603,10 @@ impl App {
                 if ui.button("Back up database…").clicked() {
                     self.backup();
                 }
+                ui.add_space(4.0);
+                if ui.button("Import from earlier app…").clicked() {
+                    self.choose_import();
+                }
             });
 
         egui::TopBottomPanel::bottom("status")
@@ -507,6 +623,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::from_rgb(28, 28, 30)).inner_margin(24.0))
             .show(ctx, |ui| match self.tab {
+                _ if self.importing.is_some() => self.draw_import(ui),
                 Tab::Dashboard => self.draw_dashboard(ui),
                 Tab::Contracts => self.draw_contracts(ui),
                 Tab::Dues => self.draw_dues(ui),
@@ -962,6 +1079,9 @@ impl App {
         self.frames += 1;
         if self.frames == 1 {
             self.repeat.on = std::env::var("PP_REPEAT").is_ok();
+            if let Ok(file) = std::env::var("PP_IMPORT") {
+                self.start_import(Path::new(&file));
+            }
             if let Some(n) = std::env::var("PP_TAB").ok().and_then(|t| t.parse::<usize>().ok()) {
                 self.tab = TABS[n % TABS.len()].0;
             }
@@ -1160,6 +1280,34 @@ mod tests {
         app.save_due();
         assert!(failed(&app));
         assert_eq!(app.dues.len(), before + 3);
+    }
+
+    #[test]
+    fn the_earlier_apps_data_can_be_imported_from_the_window() {
+        let path = crate::import::tests::old_file("gui", "");
+
+        // Not into a database that already holds data.
+        let mut used = app();
+        used.start_import(&path);
+        assert!(failed(&used));
+        assert!(used.importing.is_none());
+
+        let mut app = App::new(Store::in_memory(), TODAY);
+        app.start_import(&path);
+        assert!(!failed(&app));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.ui(ctx));
+        assert!(app.dues.is_empty());
+        app.importing.as_mut().unwrap().money_out[1] = true;
+        app.confirm_import();
+        assert!(!failed(&app));
+        assert!(app.importing.is_none());
+        assert_eq!(app.contracts.len(), 2);
+        let amounts: Vec<i64> = app.dues.iter().map(|d| d.due.amount).collect();
+        assert_eq!(amounts, vec![50_000, -8_010]);
+        assert_eq!(app.payments.len(), 2);
+        assert_eq!(app.balance, 0);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

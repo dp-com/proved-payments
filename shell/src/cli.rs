@@ -1,6 +1,7 @@
 //! Command-line interface.
 
 use crate::core::Date;
+use crate::import;
 use crate::store::{self, Store};
 use crate::text::{amount, date, day, every, money};
 use std::path::Path;
@@ -28,12 +29,33 @@ Without a command, the window opens.
                                        correct an actual payment
   payments                             list actual payments
   forecast DATE...                     expected balance at the end of each date
+  import FILE                          show what a database of the earlier app holds
+  import FILE DIRECTION...             import it into an empty database; give `in`
+                                       or `out` for each contract, in the order shown
 
 AMOUNT is like 2500.00 (money in) or -500.00 (money out). DATE is YYYY-MM-DD.
 CONTRACT is the number shown by `contracts`.
 EVERY is day, week, month or year, or with a number in front: 2weeks, 3months.
 A monthly payment on the 31st falls on the last day of shorter months.
 The database is proved_payments.db in the current directory unless --db is given.";
+
+/// What a database of the earlier app holds, as text.
+pub fn import_summary(old: &import::OldData) -> String {
+    let mut lines = vec![format!("{:>4}  {:<28}  {:>12}  {:>15}", "no.", "contract", "due payments", "actual payments")];
+    for c in &old.contracts {
+        lines.push(format!(
+            "{:>4}  {:<28}  {:>12}  {:>15}",
+            c.id,
+            c.description,
+            old.dues.iter().filter(|d| d.contract_id == c.id).count(),
+            old.payments.iter().filter(|p| p.contract_id == c.id).count()
+        ));
+    }
+    for (table, rows) in &old.ignored {
+        lines.push(format!("Not imported: table `{table}` ({rows} rows), which this program has no use for."));
+    }
+    lines.join("\n")
+}
 
 fn contract(s: &str) -> Result<u64, String> {
     s.parse().map_err(|_| format!("`{s}` is not a contract number"))
@@ -135,6 +157,39 @@ pub fn run(db: &Path, args: &[&str]) -> Result<(), String> {
                     money(p.amount), money(p.credit), p.description
                 );
             }
+        }
+        ["import", file] => {
+            let old = import::read(Path::new(file))?;
+            println!("{}", import_summary(&old));
+            println!("Nothing was imported. To import, give a direction for each contract, for example:");
+            println!("  import {file}{}", " in".repeat(old.contracts.len()));
+        }
+        ["import", file, directions @ ..] => {
+            let old = import::read(Path::new(file))?;
+            if directions.len() != old.contracts.len() {
+                return Err(format!(
+                    "The file has {} contracts, so {} directions are needed.\n\n{}",
+                    old.contracts.len(),
+                    old.contracts.len(),
+                    import_summary(&old)
+                ));
+            }
+            let mut money_out = vec![];
+            for (c, direction) in old.contracts.iter().zip(directions) {
+                match *direction {
+                    "out" => money_out.push(c.id),
+                    "in" => {}
+                    other => return Err(format!("`{other}` is not a direction; write in or out")),
+                }
+            }
+            s.import(&old, &money_out).map_err(e)?;
+            println!(
+                "Imported {} contracts, {} due payments and {} actual payments.",
+                old.contracts.len(),
+                old.dues.len(),
+                old.payments.len()
+            );
+            println!("The balance was not changed: set today's real balance with `balance AMOUNT`.");
         }
         ["forecast", dates @ ..] if !dates.is_empty() => {
             for d in dates {

@@ -191,6 +191,13 @@ Theorems are in `ProvedPayments/Recurring.lean`.
   the same note. Covered by tests. Weekends and public holidays are not
   taken into account. The due payments of one entry are not linked to each
   other afterwards: each is changed or removed on its own.
+- Importing from the earlier app (`shell/src/import.rs`): converting its
+  amounts to whole cents and its dates to day numbers, and giving each
+  contract a direction chosen by the user. A row that does not convert
+  exactly stops the import. The imported due payments must pass the check of
+  R18 or nothing is imported. Imported actual payments are history only:
+  they do not change the balance or any due payment, and cannot be undone.
+  Covered by tests.
 - Reading a date from text such as `2027-01-31`, which the shell does before
   the core checks that the date exists.
 - That the shell updates the balance by the payment amount when it records a
