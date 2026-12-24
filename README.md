@@ -64,8 +64,20 @@ Data is kept in `proved_payments.db` in the current directory, or in the file
 given with `--db FILE`. Amounts are stored as whole cents and dates as day
 numbers. Database files are ignored by git, so personal data is not committed.
 
-The shell links the Lean runtime from the local Lean toolchain, so it only
-runs on a machine with Lean installed. A self-contained binary is future work.
+## Build for distribution
+
+    scripts/build-release.sh
+
+This writes `dist/proved-payments-linux-x86_64`, a single file that runs
+without Lean installed: the Lean runtime is linked into it. It needs a Linux
+desktop (x86-64) whose C library is at least as new as the one on the machine
+that built it. The script keeps the builder's user name and folders out of the
+file.
+
+The file contains the Lean runtime (Apache 2.0), GMP (LGPL), libuv (MIT),
+LLVM's libc++ (Apache 2.0 with LLVM exception), SQLite (public domain) and
+the Rust crates listed in `shell/Cargo.lock`. Their licence terms apply when
+the file is given to others.
 
 ## Workflow for a new feature
 

@@ -49,9 +49,18 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", core.display());
     println!("cargo:rustc-link-lib=static=ProvedPayments_ProvedPayments");
+    // Link the Lean runtime and standard library statically, so the program
+    // runs on a machine without Lean. Only the parts the core uses are kept.
+    let toolchain_lib = lean_lib.parent().unwrap();
     println!("cargo:rustc-link-search=native={}", lean_lib.display());
-    println!("cargo:rustc-link-lib=dylib=leanshared");
-    // Prototype only: the Lean runtime is found in the local toolchain at run time.
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lean_lib.display());
+    println!("cargo:rustc-link-search=native={}", toolchain_lib.display());
+    println!("cargo:rustc-link-arg=-Wl,--start-group");
+    for name in ["Init", "leanrt"] {
+        println!("cargo:rustc-link-arg={}", lean_lib.join(format!("lib{name}.a")).display());
+    }
+    println!("cargo:rustc-link-arg=-Wl,--end-group");
+    for name in ["c++", "c++abi", "gmp", "uv"] {
+        println!("cargo:rustc-link-arg={}", toolchain_lib.join(format!("lib{name}.a")).display());
+    }
     println!("cargo:rerun-if-changed={}", lib.display());
 }
