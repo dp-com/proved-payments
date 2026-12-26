@@ -965,6 +965,7 @@ mod tests {
         assert_eq!(copy.dues().unwrap(), s.dues().unwrap());
         assert_eq!(copy.payments().unwrap().len(), 1);
         assert_eq!(copy.contracts().unwrap().len(), 2);
+        drop(copy); // Windows does not delete a file that is still open.
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

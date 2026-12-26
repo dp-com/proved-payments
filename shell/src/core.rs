@@ -9,10 +9,8 @@ use std::sync::Once;
 type LeanObj = *mut c_void;
 
 extern "C" {
-    fn lean_initialize_runtime_module();
-    fn lean_io_mark_end_initialization();
-    fn initialize_ProvedPayments_ProvedPayments(builtin: u8) -> LeanObj;
-
+    fn pp_shim_init();
+    fn pp_shim_thread_init();
     fn pp_shim_inc(o: LeanObj);
     fn pp_shim_dec(o: LeanObj);
 
@@ -55,11 +53,26 @@ extern "C" {
 
 static INIT: Once = Once::new();
 
+thread_local! {
+    static THREAD_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Starts the Lean runtime once, and prepares each further thread that uses
+/// the core. The program itself uses one thread; the tests use several.
 fn init() {
-    INIT.call_once(|| unsafe {
-        lean_initialize_runtime_module();
-        initialize_ProvedPayments_ProvedPayments(1);
-        lean_io_mark_end_initialization();
+    THREAD_READY.with(|ready| {
+        if ready.get() {
+            return;
+        }
+        let mut started_here = false;
+        INIT.call_once(|| {
+            unsafe { pp_shim_init() };
+            started_here = true;
+        });
+        if !started_here {
+            unsafe { pp_shim_thread_init() };
+        }
+        ready.set(true);
     });
 }
 

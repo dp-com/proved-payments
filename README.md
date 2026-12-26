@@ -87,18 +87,32 @@ history and cannot be undone. In the window: "Import from earlier app…".
 
 ## Build for distribution
 
-    scripts/build-release.sh
+    scripts/build-release.sh     # Linux and macOS
+    scripts/build-windows.sh     # Windows, in Git Bash
 
-This writes `dist/proved-payments-linux-x86_64`, a single file that runs
-without Lean installed: the Lean runtime is linked into it. It needs a Linux
-desktop (x86-64) whose C library is at least as new as the one on the machine
-that built it. The script keeps the builder's user name and folders out of the
-file.
+Each writes one program file to `dist/`, for the system it runs on. The file
+runs without Lean installed: the Lean runtime is linked into it. The scripts
+keep the builder's user name and folders out of the Linux and macOS files.
 
-The file contains the Lean runtime (Apache 2.0), GMP (LGPL), libuv (MIT),
+| System | File | Needs |
+|---|---|---|
+| Linux, x86-64 | `proved-payments-linux-x86_64` | A desktop whose C library is at least as new as the builder's (glibc 2.39 for the published file). |
+| Windows, x86-64 | `proved-payments-windows-x86_64.exe` | Windows 10 version 1903 or newer. |
+| macOS, Apple silicon | `proved-payments-macos-arm64` | A macOS at least as new as the builder's. |
+| macOS, Intel | `proved-payments-macos-x86_64` | A macOS at least as new as the builder's. |
+
+On Windows the program is built for Rust's `x86_64-pc-windows-gnullvm`
+target with the CLANG64 tools of MSYS2, because that is the compiler family
+Lean itself uses there and Lean's runtime has to be part of the program
+file. The script's header lists what to install.
+
+`.github/workflows/build.yml` runs these builds and all tests on GitHub's
+machines for the four systems and keeps the program files.
+
+The files contain the Lean runtime (Apache 2.0), GMP (LGPL), libuv (MIT),
 LLVM's libc++ (Apache 2.0 with LLVM exception), SQLite (public domain) and
 the Rust crates listed in `shell/Cargo.lock`. Their licence terms apply when
-the file is given to others; see `THIRD-PARTY.md`.
+a file is given to others; see `THIRD-PARTY.md`.
 
 ## Workflow for a new feature
 
