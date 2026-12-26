@@ -1,7 +1,7 @@
 # Third-party software
 
-The program file built by `scripts/build-release.sh` contains the software
-below. Each part stays under its own licence.
+The program files built by `scripts/build-release.sh` (Linux, macOS) and
+`scripts/build-windows.sh` (Windows) contain the software below. Each part stays under its own licence.
 
 ## Linked from the Lean toolchain
 
@@ -10,12 +10,20 @@ below. Each part stays under its own licence.
 | Lean 4 runtime and core library | Apache 2.0 |
 | GMP | LGPL 3 or GPL 2 (at your choice) |
 | libuv | MIT |
-| LLVM libc++ and libc++abi | Apache 2.0 with LLVM exception |
+| LLVM libc++ and libc++abi (Linux and Windows; macOS uses the system's) | Apache 2.0 with LLVM exception |
+| winpthreads, from MinGW-w64 (Windows only) | MIT and BSD 3-clause |
 
 The full licence texts are in the file `LICENSES` of the Lean toolchain
 named in `lean-toolchain`. GMP is used unchanged. Because this repository
 contains everything needed to build the program, anyone can rebuild it with a
 different version of GMP, as the LGPL requires.
+
+## Windows only, from MSYS2
+
+| Software | Licence |
+|---|---|
+| MinGW-w64 runtime | Zope Public License 2.1 and public domain |
+| LLVM libunwind and compiler-rt | Apache 2.0 with LLVM exception |
 
 ## SQLite
 
