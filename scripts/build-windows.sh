@@ -31,7 +31,6 @@ leanc -c -O2 shell/shim.c -o dist/windows/shim.o
 
 # Tests and the program need the core beside them or on PATH.
 rm dist/windows/shim.o
-[ -z "${PP_CORE_ONLY:-}" ] || exit 0
 export PATH="$root/dist/windows:$PATH"
 (cd shell && cargo test --release && cargo build --release)
 cp shell/target/release/proved_payments_shell.exe dist/windows/proved-payments.exe
