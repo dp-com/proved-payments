@@ -17,9 +17,10 @@ P=$(lean --print-prefix | tr '\\' '/')
 core=$(find .lake/build/lib -maxdepth 1 -name '*ProvedPayments*.a' | head -n 1)
 [ -n "$core" ] || { ls -R .lake/build/lib | head -n 40; echo "core library not found"; exit 1; }
 mkdir -p dist/windows
-"$P/bin/clang.exe" --sysroot "$P" -fuse-ld=lld -shared -O2 \
+leanc -c -O2 shell/shim.c -o dist/windows/shim.o
+"$P/bin/clang.exe" --sysroot "$P" -fuse-ld=lld -shared \
   -o dist/windows/pp_core.dll \
-  -I "$P/include" shell/shim.c \
+  dist/windows/shim.o \
   -Wl,--export-all-symbols \
   -Wl,--whole-archive "$core" -Wl,--no-whole-archive \
   -L "$P/lib" -L "$P/lib/lean" \
@@ -29,6 +30,7 @@ mkdir -p dist/windows
   -lucrtbase -lbcrypt -lm -Wl,--gc-sections
 
 # Tests and the program need the core beside them or on PATH.
+rm dist/windows/shim.o
 export PATH="$root/dist/windows:$PATH"
 (cd shell && cargo test --release && cargo build --release)
 cp shell/target/release/proved_payments_shell.exe dist/windows/proved-payments.exe
