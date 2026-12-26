@@ -34,7 +34,7 @@ jobs:
       - name: Build and test (Windows)
         if: runner.os == 'Windows'
         run: |
-          scripts/build-windows.sh || true
+          PP_CORE_ONLY=1 scripts/build-windows.sh
           export PATH="$PWD/dist/windows:$PATH"
           cat > probe.c <<'EOF'
           #include <stdio.h>
@@ -63,15 +63,9 @@ jobs:
             return 0;
           }
           EOF
-          gcc -g probe.c -o probe.exe && ./probe.exe; echo "probe exit $?"
-          (cd shell && cargo build --release 2>&1 | tail -n 2)
-          E=shell/target/release/proved_payments_shell.exe
-          $E --db smoke.db balance 12.34; echo "cli exit $?"
-          $E --db smoke.db contract Rent; echo "cli exit $?"
-          $E --db smoke.db due 1 -500.00 2027-01-31; echo "cli exit $?"
-          $E --db smoke.db forecast 2027-03-01; echo "cli exit $?"
-          T=$(ls shell/target/release/deps/proved_payments_shell-*.exe | head -n 1); echo "$T"
-          gdb -batch -ex run -ex bt -ex "info registers" -ex "info sharedlibrary" --args "$T" --test-threads=1 core::tests 2>&1 | tail -n 70 || true
+          gcc -g probe.c -o probe.exe
+          ./probe.exe || echo "probe exit $?"
+          gdb -batch -ex run -ex bt -ex "info registers" -ex "x/12i \$pc-20" -ex "info sharedlibrary" -ex "thread apply all bt" --args ./probe.exe 2>&1 | tail -n 110 || true
           exit 1
       - name: Build and test (macOS)
         if: runner.os == 'macOS'
