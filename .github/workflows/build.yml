@@ -1,3 +1,6 @@
+# Builds and tests the program on each supported system and keeps the
+# program files as artifacts of the run. Started by hand, or by a push to
+# the branch `ci-builds`.
 name: build
 on:
   push:
@@ -10,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-24.04, windows-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -23,41 +26,42 @@ jobs:
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
           sh elan-init.sh -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Toolchain layout
-        run: |
-          lean --version
-          P=$(lean --print-prefix)
-          leanc --print-ldflags
-          ls "$P/lib"
-          ls "$P/lib/lean" | grep -E '\.(a|lib|dll|dylib)$'
-          rustc -vV
       - name: Install the LLVM MinGW tools (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: C:\msys64\usr\bin\bash.exe -lc "pacman -S --noconfirm --needed mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-libc++ mingw-w64-clang-x86_64-libunwind mingw-w64-clang-x86_64-compiler-rt"
+      - name: Check the proofs
+        run: |
+          lake build
+          ! grep -rn -E "sorry|native_decide|^axiom" ProvedPayments/
       - name: Build and test (Windows)
         if: runner.os == 'Windows'
         run: |
-          ls /c/msys64/clang64/bin | head -n 40
-          ls /c/msys64/clang64/lib | grep -E "unwind|c\+\+|pthread|kernel32|opengl32|gdi32" || true
           scripts/build-windows.sh
-          E=dist/proved-payments-windows-x86_64.exe
-          objdump -p $E | grep "DLL Name"
-          PATH="/c/Windows/System32" $E --db smoke.db balance 12.34
-          PATH="/c/Windows/System32" $E --db smoke.db contract Rent
-          PATH="/c/Windows/System32" $E --db smoke.db due repeat 1 -500.00 2027-01-31 3 month
-          PATH="/c/Windows/System32" $E --db smoke.db forecast 2027-03-01 | tee out.txt
-          grep -q -- "-987.66" out.txt
-          rm smoke.db out.txt
-      - name: Build and test (macOS)
-        if: runner.os == 'macOS'
+          objdump -p dist/*.exe | grep "DLL Name"
+      - name: Build and test (Linux, macOS)
+        if: runner.os != 'Windows'
         run: |
-          lake build ProvedPayments ProvedPayments:static
+          lake build ProvedPayments:static
           (cd shell && cargo test --release)
           scripts/build-release.sh
-          otool -L dist/proved-payments-macos-*
-          for f in dist/proved-payments-macos-*; do "$f" --db smoke.db balance 12.34; "$f" --db smoke.db forecast 2027-01-01; done
+          if [ "$RUNNER_OS" = macOS ]; then otool -L dist/*; else ldd dist/*; fi
+      - name: Try the program
+        run: |
+          E=$(ls dist/proved-payments-*)
+          if [ "$RUNNER_OS" = Windows ]; then export PATH="/c/Windows/System32"; fi
+          "$E" --db smoke.db balance 12.34
+          "$E" --db smoke.db contract Rent
+          "$E" --db smoke.db due repeat 1 -500.00 2027-01-31 3 month
+          "$E" --db smoke.db forecast 2027-03-01 > out.txt
+          /usr/bin/cat out.txt 2>/dev/null || true
+          /usr/bin/grep -q -- "-987.66" out.txt
+          /usr/bin/rm smoke.db out.txt
+      - name: Checksum
+        run: |
+          cd dist
+          if command -v sha256sum >/dev/null; then sha256sum proved-payments-*; else shasum -a 256 proved-payments-*; fi
       - uses: actions/upload-artifact@v4
         with:
           name: proved-payments-${{ matrix.os }}
-          path: dist/
+          path: dist/proved-payments-*
