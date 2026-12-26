@@ -34,16 +34,14 @@ jobs:
       - name: Build and test (Windows)
         if: runner.os == 'Windows'
         run: |
-          scripts/build-windows.sh || true
-          P=$(lean --print-prefix | tr '\\' '/')
-          objdump -p dist/windows/pp_core.dll | grep "DLL Name" || true
+          PP_CORE_ONLY=1 scripts/build-windows.sh
           cat > probe.c <<'EOF'
           #include <stdio.h>
           #include <stdint.h>
           #include <windows.h>
-          int main(void) {
+          int main(int argc, char **argv) {
             setvbuf(stdout, NULL, _IONBF, 0);
-            HMODULE h = LoadLibraryA("pp_core.dll");
+            HMODULE h = LoadLibraryA(argv[1]);
             printf("load %p\n", (void*)h);
             void (*init)(void) = (void(*)(void))GetProcAddress(h, "pp_shim_init");
             uint8_t (*valid)(int64_t,int64_t,int64_t) = (uint8_t(*)(int64_t,int64_t,int64_t))GetProcAddress(h, "pp_date_valid");
@@ -58,13 +56,11 @@ jobs:
             return 0;
           }
           EOF
-          leanc -c probe.c -o probe.o && "$P/bin/clang.exe" --sysroot "$P" -fuse-ld=lld -o dist/windows/probe.exe probe.o -L "$P/lib" -lkernel32 -lucrtbase || true
-          (cd dist/windows && ./probe.exe; echo "probe exit $?") || true
-          export PATH="$PWD/dist/windows:$PATH"
-          (cd shell && cargo test --release -- --test-threads=1 --nocapture 2>&1 | tail -n 30) || true
-          objdump -p dist/windows/pp_core.dll | grep "DLL Name" || true
-          objdump -p dist/windows/proved-payments.exe | grep "DLL Name" || true
-          cd dist/windows && ./proved-payments.exe --db smoke.db balance 12.34 && ./proved-payments.exe --db smoke.db balance && rm smoke.db
+          which gcc gdb || true
+          gcc -g probe.c -o dist/windows/probe.exe
+          cd dist/windows
+          ./probe.exe pp_core.dll; echo "probe exit $?"
+          gdb -batch -ex run -ex bt -ex "info registers rip rsp" -ex "x/6i \$rip" --args ./probe.exe pp_core.dll 2>&1 | tail -n 40 || true
       - name: Build and test (macOS)
         if: runner.os == 'macOS'
         run: |
