@@ -14,12 +14,14 @@ cd "$root"
 lake build ProvedPayments ProvedPayments:static
 
 P=$(lean --print-prefix | tr '\\' '/')
+core=$(find .lake/build/lib -maxdepth 1 -name '*ProvedPayments*.a' | head -n 1)
+[ -n "$core" ] || { ls -R .lake/build/lib | head -n 40; echo "core library not found"; exit 1; }
 mkdir -p dist/windows
 "$P/bin/clang.exe" --sysroot "$P" -fuse-ld=lld -shared -O2 \
   -o dist/windows/pp_core.dll \
   -I "$P/include" shell/shim.c \
   -Wl,--export-all-symbols \
-  -Wl,--whole-archive .lake/build/lib/libProvedPayments_ProvedPayments.a -Wl,--no-whole-archive \
+  -Wl,--whole-archive "$core" -Wl,--no-whole-archive \
   -L "$P/lib" -L "$P/lib/lean" \
   -Wl,--start-group -lInit -lleanrt -Wl,--end-group \
   -Wl,-Bstatic -lc++ -lc++abi -lgmp -luv -lunwind -lpthread -Wl,-Bdynamic \
