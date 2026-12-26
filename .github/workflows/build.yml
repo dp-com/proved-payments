@@ -64,11 +64,32 @@ jobs:
           }
           EOF
           gcc -g probe.c -o probe.exe
-          objdump -p dist/windows/pp_core.dll | grep -i -E "thread storage|Entry 9" || true
-          ./probe.exe || echo "probe exit $?"
-          printf 'run\nbt 25\ninfo registers rip rsp rax rcx rdx\nx/14i $pc-24\ninfo sharedlibrary\n' > cmds.gdb
+          cat > petls.py <<'EOF'
+          import struct,sys
+          d=open(sys.argv[1],'rb').read()
+          pe=struct.unpack_from('<I',d,0x3c)[0]
+          nsec=struct.unpack_from('<H',d,pe+6)[0]; optsz=struct.unpack_from('<H',d,pe+20)[0]
+          opt=pe+24; base=struct.unpack_from('<Q',d,opt+24)[0]
+          tls_rva,tls_sz=struct.unpack_from('<II',d,opt+112+9*8)
+          secs=[]
+          for i in range(nsec):
+              o=opt+optsz+40*i
+              name=d[o:o+8].rstrip(b'\0').decode(); vsz,va,rsz,ro=struct.unpack_from('<IIII',d,o+8)
+              secs.append((name,va,vsz,ro)); print('sec',name,hex(va),hex(vsz))
+          def off(rva):
+              for n,va,vs,ro in secs:
+                  if va<=rva<va+max(vs,1): return ro+rva-va
+          print('tls dir rva',hex(tls_rva),tls_sz)
+          s,e,idx,cb,zf,ch=struct.unpack_from('<QQQQII',d,off(tls_rva))
+          print('start',hex(s-base),'end',hex(e-base),'size',e-s,'index@',hex(idx-base),'callbacks@',hex(cb-base),'zerofill',zf)
+          EOF
+          python petls.py dist/windows/pp_core.dll
+          printf 'run\nbt 6\nx/16i mi_malloc\n' > cmds.gdb
           gdb -batch -x cmds.gdb --args ./probe.exe > gdb.txt 2>&1 || true
-          head -n 90 gdb.txt
+          grep -A 30 SIGSEGV gdb.txt | head -n 45
+          P=$(lean --print-prefix | tr '\\' '/')
+          "$P/bin/clang.exe" --sysroot "$P" -fuse-ld=lld -shared -Wl,--version || true
+          nm "$P/lib/lean/libleanrt.a" 2>/dev/null | grep -i -E "tls|emutls" | sort | uniq -c | sort -rn | head -n 20 || true
           exit 1
       - name: Build and test (macOS)
         if: runner.os == 'macOS'
