@@ -49,14 +49,15 @@ jobs:
       - name: Try the program
         run: |
           E=$(ls dist/proved-payments-*)
-          if [ "$RUNNER_OS" = Windows ]; then export PATH="/c/Windows/System32"; fi
-          "$E" --db smoke.db balance 12.34
-          "$E" --db smoke.db contract Rent
-          "$E" --db smoke.db due repeat 1 -500.00 2027-01-31 3 month
-          "$E" --db smoke.db forecast 2027-03-01 > out.txt
-          /usr/bin/cat out.txt 2>/dev/null || true
-          /usr/bin/grep -q -- "-987.66" out.txt
-          /usr/bin/rm smoke.db out.txt
+          # On Windows, without the build tools on the path, so that a missing DLL shows.
+          run() { if [ "$RUNNER_OS" = Windows ]; then PATH="/c/Windows/System32" "$E" "$@"; else "$E" "$@"; fi; }
+          run --db smoke.db balance 12.34
+          run --db smoke.db contract Rent
+          run --db smoke.db due repeat 1 -500.00 2027-01-31 3 month
+          run --db smoke.db forecast 2027-03-01 > out.txt
+          cat out.txt
+          grep -q -- "-987.66" out.txt
+          rm smoke.db out.txt
       - name: Checksum
         run: |
           cd dist
