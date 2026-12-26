@@ -98,7 +98,7 @@ file.
 The file contains the Lean runtime (Apache 2.0), GMP (LGPL), libuv (MIT),
 LLVM's libc++ (Apache 2.0 with LLVM exception), SQLite (public domain) and
 the Rust crates listed in `shell/Cargo.lock`. Their licence terms apply when
-the file is given to others.
+the file is given to others; see `THIRD-PARTY.md`.
 
 ## Workflow for a new feature
 
@@ -107,3 +107,13 @@ the file is given to others.
 3. State it as a Lean theorem.
 4. Implement in Lean and prove the theorem.
 5. Expose it in `Ffi.lean` and use it from the shell.
+
+## Licence
+
+Copyright 2026 Proved Software. Licensed under the Apache License, Version
+2.0; see `LICENSE`. Third-party software in the program file is listed in
+`THIRD-PARTY.md`.
+
+The proofs cover what `REQUIREMENTS.md` says they cover, and that file also
+lists what they do not cover. The software comes without warranty, as the
+licence states.
