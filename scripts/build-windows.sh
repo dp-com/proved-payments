@@ -27,7 +27,7 @@ leanc -c -O2 shell/shim.c -o dist/windows/shim.o
   -Wl,--start-group -lInit -lleanrt -Wl,--end-group \
   -Wl,-Bstatic -lc++ -lc++abi -lgmp -luv -lunwind -lpthread -Wl,-Bdynamic \
   -lpsapi -luser32 -ladvapi32 -liphlpapi -luserenv -lws2_32 -ldbghelp -lole32 -lshell32 \
-  -lucrtbase -lbcrypt -lm -Wl,--gc-sections
+  -licu -lucrtbase -lbcrypt -lm -Wl,--gc-sections
 
 # Tests and the program need the core beside them or on PATH.
 rm dist/windows/shim.o
