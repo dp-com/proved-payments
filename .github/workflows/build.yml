@@ -1,0 +1,35 @@
+name: build
+on:
+  push:
+    branches: [ci-builds]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-14, macos-13]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Probe
+        run: |
+          lean --version
+          P=$(lean --print-prefix); echo "$P"
+          leanc --print-ldflags
+          leanc --print-cflags
+          ls "$P" "$P/bin" "$P/lib" | head -150
+          ls "$P/lib/lean" | grep -v -E '^(Init|Lean|Lake|Std)' | head -80
+          ls "$P/lib/lean" | grep -E '\.(a|lib|dll|dylib)$'
+          rustc -vV
+          uname -a
