@@ -65,7 +65,9 @@ jobs:
           EOF
           gcc -g probe.c -o probe.exe
           ./probe.exe || echo "probe exit $?"
-          gdb -batch -ex run -ex bt -ex "info registers" -ex "x/12i \$pc-20" -ex "info sharedlibrary" -ex "thread apply all bt" --args ./probe.exe 2>&1 | tail -n 110 || true
+          printf 'run\nbt 25\ninfo registers rip rsp rax rcx rdx\nx/14i $pc-24\ninfo sharedlibrary\n' > cmds.gdb
+          gdb -batch -x cmds.gdb --args ./probe.exe > gdb.txt 2>&1 || true
+          head -n 90 gdb.txt
           exit 1
       - name: Build and test (macOS)
         if: runner.os == 'macOS'
