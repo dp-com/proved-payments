@@ -21,7 +21,7 @@ leanc -c -O2 shell/shim.c -o dist/windows/shim.o
 "$P/bin/clang.exe" --sysroot "$P" -fuse-ld=lld -shared \
   -o dist/windows/pp_core.dll \
   dist/windows/shim.o \
-  -Wl,--export-all-symbols \
+  -Wl,--export-all-symbols -Wl,-u,_tls_used \
   -Wl,--whole-archive "$core" -Wl,--no-whole-archive \
   -L "$P/lib" -L "$P/lib/lean" \
   -Wl,--start-group -lInit -lleanrt -Wl,--end-group \

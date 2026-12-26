@@ -64,6 +64,7 @@ jobs:
           }
           EOF
           gcc -g probe.c -o probe.exe
+          objdump -p dist/windows/pp_core.dll | grep -i -E "thread storage|Entry 9" || true
           ./probe.exe || echo "probe exit $?"
           printf 'run\nbt 25\ninfo registers rip rsp rax rcx rdx\nx/14i $pc-24\ninfo sharedlibrary\n' > cmds.gdb
           gdb -batch -x cmds.gdb --args ./probe.exe > gdb.txt 2>&1 || true
