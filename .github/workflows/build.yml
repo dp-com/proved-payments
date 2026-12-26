@@ -31,66 +31,24 @@ jobs:
           ls "$P/lib"
           ls "$P/lib/lean" | grep -E '\.(a|lib|dll|dylib)$'
           rustc -vV
+      - name: Install the LLVM MinGW tools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: C:\msys64\usr\bin\bash.exe -lc "pacman -S --noconfirm --needed mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-libc++ mingw-w64-clang-x86_64-libunwind mingw-w64-clang-x86_64-compiler-rt"
       - name: Build and test (Windows)
         if: runner.os == 'Windows'
         run: |
-          PP_CORE_ONLY=1 scripts/build-windows.sh
-          export PATH="$PWD/dist/windows:$PATH"
-          cat > probe.c <<'EOF'
-          #include <stdio.h>
-          #include <stdint.h>
-          #include <windows.h>
-          static HMODULE h;
-          static DWORD WINAPI work(LPVOID arg) {
-            void (*init)(void) = (void(*)(void))GetProcAddress(h, arg ? "pp_shim_thread_init" : "pp_shim_init");
-            uint8_t (*valid)(int64_t,int64_t,int64_t) = (uint8_t(*)(int64_t,int64_t,int64_t))GetProcAddress(h, "pp_date_valid");
-            void* (*empty)(void*) = (void*(*)(void*))GetProcAddress(h, "pp_dues_empty");
-            void* (*push)(void*,uint64_t,uint64_t,int64_t,int64_t,int64_t) = (void*(*)(void*,uint64_t,uint64_t,int64_t,int64_t,int64_t))GetProcAddress(h, "pp_dues_push");
-            uint64_t (*len)(void*) = (uint64_t(*)(void*))GetProcAddress(h, "pp_dues_len");
-            init();
-            printf("init done (%s)\n", arg ? "second thread" : "first thread");
-            printf("valid %d\n", (int)valid(2027, 2, 28));
-            void *l = push(empty((void*)1), 1, 1, -500, 10, 0);
-            printf("len %llu\n", (unsigned long long)len(l));
-            return 0;
-          }
-          int main(void) {
-            setvbuf(stdout, NULL, _IONBF, 0);
-            h = LoadLibraryA("pp_core.dll");
-            HANDLE t = CreateThread(NULL, 0, work, NULL, 0, NULL); WaitForSingleObject(t, INFINITE);
-            t = CreateThread(NULL, 0, work, (LPVOID)1, 0, NULL); WaitForSingleObject(t, INFINITE);
-            printf("threads done\n");
-            return 0;
-          }
-          EOF
-          gcc -g probe.c -o probe.exe
-          cat > petls.py <<'EOF'
-          import struct,sys
-          d=open(sys.argv[1],'rb').read()
-          pe=struct.unpack_from('<I',d,0x3c)[0]
-          nsec=struct.unpack_from('<H',d,pe+6)[0]; optsz=struct.unpack_from('<H',d,pe+20)[0]
-          opt=pe+24; base=struct.unpack_from('<Q',d,opt+24)[0]
-          tls_rva,tls_sz=struct.unpack_from('<II',d,opt+112+9*8)
-          secs=[]
-          for i in range(nsec):
-              o=opt+optsz+40*i
-              name=d[o:o+8].rstrip(b'\0').decode(); vsz,va,rsz,ro=struct.unpack_from('<IIII',d,o+8)
-              secs.append((name,va,vsz,ro)); print('sec',name,hex(va),hex(vsz))
-          def off(rva):
-              for n,va,vs,ro in secs:
-                  if va<=rva<va+max(vs,1): return ro+rva-va
-          print('tls dir rva',hex(tls_rva),tls_sz)
-          s,e,idx,cb,zf,ch=struct.unpack_from('<QQQQII',d,off(tls_rva))
-          print('start',hex(s-base),'end',hex(e-base),'size',e-s,'index@',hex(idx-base),'callbacks@',hex(cb-base),'zerofill',zf)
-          EOF
-          python petls.py dist/windows/pp_core.dll
-          printf 'run\nbt 6\nx/16i mi_malloc\n' > cmds.gdb
-          gdb -batch -x cmds.gdb --args ./probe.exe > gdb.txt 2>&1 || true
-          grep -A 30 SIGSEGV gdb.txt | head -n 45
-          P=$(lean --print-prefix | tr '\\' '/')
-          "$P/bin/clang.exe" --sysroot "$P" -fuse-ld=lld -shared -Wl,--version || true
-          nm "$P/lib/lean/libleanrt.a" 2>/dev/null | grep -i -E "tls|emutls" | sort | uniq -c | sort -rn | head -n 20 || true
-          exit 1
+          ls /c/msys64/clang64/bin | head -n 40
+          ls /c/msys64/clang64/lib | grep -E "unwind|c\+\+|pthread|kernel32|opengl32|gdi32" || true
+          scripts/build-windows.sh
+          E=dist/proved-payments-windows-x86_64.exe
+          objdump -p $E | grep "DLL Name"
+          PATH="/c/Windows/System32" $E --db smoke.db balance 12.34
+          PATH="/c/Windows/System32" $E --db smoke.db contract Rent
+          PATH="/c/Windows/System32" $E --db smoke.db due repeat 1 -500.00 2027-01-31 3 month
+          PATH="/c/Windows/System32" $E --db smoke.db forecast 2027-03-01 | tee out.txt
+          grep -q -- "-987.66" out.txt
+          rm smoke.db out.txt
       - name: Build and test (macOS)
         if: runner.os == 'macOS'
         run: |

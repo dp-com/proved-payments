@@ -8,9 +8,6 @@ use std::sync::Once;
 
 type LeanObj = *mut c_void;
 
-// On Windows the core is a separate file, `pp_core.dll`, built with Lean's
-// own C compiler; elsewhere it is linked into the program (see `build.rs`).
-#[cfg_attr(windows, link(name = "pp_core", kind = "raw-dylib"))]
 extern "C" {
     fn pp_shim_init();
     fn pp_shim_thread_init();
