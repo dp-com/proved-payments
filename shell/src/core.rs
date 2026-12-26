@@ -8,11 +8,11 @@ use std::sync::Once;
 
 type LeanObj = *mut c_void;
 
+// On Windows the core is a separate file, `pp_core.dll`, built with Lean's
+// own C compiler; elsewhere it is linked into the program (see `build.rs`).
+#[cfg_attr(windows, link(name = "pp_core", kind = "raw-dylib"))]
 extern "C" {
-    fn lean_initialize_runtime_module();
-    fn lean_io_mark_end_initialization();
-    fn initialize_ProvedPayments_ProvedPayments(builtin: u8) -> LeanObj;
-
+    fn pp_shim_init();
     fn pp_shim_inc(o: LeanObj);
     fn pp_shim_dec(o: LeanObj);
 
@@ -57,9 +57,7 @@ static INIT: Once = Once::new();
 
 fn init() {
     INIT.call_once(|| unsafe {
-        lean_initialize_runtime_module();
-        initialize_ProvedPayments_ProvedPayments(1);
-        lean_io_mark_end_initialization();
+        pp_shim_init();
     });
 }
 

@@ -6,30 +6,47 @@ on:
 permissions:
   contents: read
 jobs:
-  probe:
+  build:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-14, macos-13]
+        os: [windows-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: Install elan
+      - name: Install Lean
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
           sh elan-init.sh -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Probe
+      - name: Toolchain layout
         run: |
           lean --version
-          P=$(lean --print-prefix); echo "$P"
+          P=$(lean --print-prefix)
           leanc --print-ldflags
-          leanc --print-cflags
-          ls "$P" "$P/bin" "$P/lib" | head -150
-          ls "$P/lib/lean" | grep -v -E '^(Init|Lean|Lake|Std)' | head -80
+          ls "$P/lib"
           ls "$P/lib/lean" | grep -E '\.(a|lib|dll|dylib)$'
           rustc -vV
-          uname -a
+      - name: Build and test (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          scripts/build-windows.sh
+          objdump -p dist/windows/pp_core.dll | grep "DLL Name" || true
+          objdump -p dist/windows/proved-payments.exe | grep "DLL Name" || true
+          cd dist/windows && ./proved-payments.exe --db smoke.db balance 12.34 && ./proved-payments.exe --db smoke.db balance && rm smoke.db
+      - name: Build and test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          lake build ProvedPayments ProvedPayments:static
+          (cd shell && cargo test --release)
+          scripts/build-release.sh
+          otool -L dist/proved-payments-macos-*
+          for f in dist/proved-payments-macos-*; do "$f" --db smoke.db balance 12.34; "$f" --db smoke.db forecast 2027-01-01; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proved-payments-${{ matrix.os }}
+          path: dist/

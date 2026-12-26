@@ -3,6 +3,14 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    // On Windows the core is `pp_core.dll`, built by scripts/build-windows.sh;
+    // the shell finds it at run time and links nothing here.
+    let target = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    if target == "windows" {
+        // Lean code can recurse deeply; give the program a 16 MB stack.
+        println!("cargo:rustc-link-arg-bins=/STACK:16777216");
+        return;
+    }
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
         .parent()
         .unwrap()
@@ -54,13 +62,28 @@ fn main() {
     let toolchain_lib = lean_lib.parent().unwrap();
     println!("cargo:rustc-link-search=native={}", lean_lib.display());
     println!("cargo:rustc-link-search=native={}", toolchain_lib.display());
-    println!("cargo:rustc-link-arg=-Wl,--start-group");
+    // `Init` and `leanrt` refer to each other. The GNU linker needs to be
+    // told; Apple's linker resolves this by itself.
+    let group = target != "macos";
+    if group {
+        println!("cargo:rustc-link-arg=-Wl,--start-group");
+    }
     for name in ["Init", "leanrt"] {
         println!("cargo:rustc-link-arg={}", lean_lib.join(format!("lib{name}.a")).display());
     }
-    println!("cargo:rustc-link-arg=-Wl,--end-group");
+    if group {
+        println!("cargo:rustc-link-arg=-Wl,--end-group");
+    }
     for name in ["c++", "c++abi", "gmp", "uv"] {
-        println!("cargo:rustc-link-arg={}", toolchain_lib.join(format!("lib{name}.a")).display());
+        // Use the toolchain's own copy where it ships one, else the system's.
+        let file = [toolchain_lib, lean_lib.as_path()]
+            .iter()
+            .map(|dir| dir.join(format!("lib{name}.a")))
+            .find(|f| f.exists());
+        match file {
+            Some(f) => println!("cargo:rustc-link-arg={}", f.display()),
+            None => println!("cargo:rustc-link-arg=-l{name}"),
+        }
     }
     println!("cargo:rerun-if-changed={}", lib.display());
 }
